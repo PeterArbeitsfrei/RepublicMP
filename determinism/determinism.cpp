@@ -913,6 +913,7 @@ static void HookedLoadWorld(void)
     // A probe run starts its generator epoch exactly at the load, so the
     // random numbers the load itself draws are the same in both runs.
     bool session = g_sessionLoadPending;
+    StateHash_WatchReset();
     ModSave_BeforeLoad();
     CameraKeep_BeforeLoad(session);
     if (g_probeState == PROBE_WAIT_LOAD || session) {
@@ -1625,6 +1626,7 @@ static void HookedSimStep(__int64 world)
             }
         }
         SiteWatch_Check("held frame draw", false);
+        if (g_sessionRunning) StateHash_WatchVehicles("held frame", g_stepCount);
         g_framePhase = 4;
         return;
     }
@@ -1644,6 +1646,7 @@ static void HookedSimStep(__int64 world)
     g_inEarly = false;
     SimPatches_AfterEarly();
     SiteWatch_Check("Early", true);
+    if (g_sessionRunning) StateHash_WatchVehicles("Early", g_stepCount + 1);
     WriteGameSpeed(0);
     *(int*)(g_exeBase + 0x9D54BC) = kSpeedSentinel;
     memcpy(g_tickTimer, g_exeBase + GAME_TIMER_RVA, sizeof(g_tickTimer));
@@ -1684,6 +1687,7 @@ void Determinism_AfterLate()
         ++g_stepCount;
         for (int i = 0; i < g_stepObserverCount; i++) g_stepObservers[i]();
         if (g_sessionRunning) {
+            StateHash_WatchVehicles("Late", g_stepCount, true);
             if (g_moneyTrace) RecordMoneyTick();
             if (!g_sessionHost) LockstepNet_Ack(g_stepCount);
             if (g_stepCount % LOCKSTEP_HASH_TICKS == 0) {

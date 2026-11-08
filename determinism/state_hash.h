@@ -32,6 +32,7 @@
 
 #include "host.h"
 #include <vector>
+#include <string>
 
 struct StateSummary {
     int day, year;
@@ -61,6 +62,15 @@ bool StateHash_Compute(StateSummary* out);
 
 // Combined hash of all subsystems.
 unsigned long long StateHash_All(const StateSummary& s);
+
+// Logs the moment a vehicle's position stops being a place on the map (and when
+// it is one again), with what the vehicle was doing. phase: when in the frame.
+// keepHistory (the tick's end): every few ticks each vehicle's fields are kept too.
+void StateHash_WatchVehicles(const char* phase, unsigned long long tick, bool keepHistory = false);
+// The kept vehicle history up to a tick, as lines for a desync report.
+void StateHash_VehicleHistoryLines(unsigned long long tick, std::vector<std::string>& out);
+// Forgets the vehicles seen (a load: their memory is another's now).
+void StateHash_WatchReset();
 
 // Per-object detail for the probe: what the subsystem hashes cover, one
 // record per list entry, so two runs can name the first objects that differ.

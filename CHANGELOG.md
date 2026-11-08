@@ -95,7 +95,16 @@ build (the build check refuses another DLL).
   taken and by which truck, each change of a truck's job, each waste slot as the
   search judges it, the lists of resources it is given and the world's resource
   pointers it compares. The log also lists, every 300 ticks, the construction
-  sites paid with money or with a progress below 0.
+  sites paid with money or with a progress below 0. A vehicle desync's report
+  has each vehicle's fields every 5 ticks for the last 60 (a digest line per
+  vehicle, the fields of moving rail vehicles), so two reports show the tick and
+  the field a vehicle parted on.
+- **Fix: a desync from a vehicle with no position** - a small plane once held the
+  bits of a pointer where its position belongs, a different one on each PC, and
+  the games' check called that a desync. A position that is no place on the map
+  (not a number, or beyond 100 km) is no longer compared, and the log names the
+  moment a vehicle's position stops being one (`VEHICLE_WATCH`), with what the
+  vehicle was doing.
 - **The waste trucks' jobs are compared too** (`waste trucks' jobs`) - the games'
   check covered a truck's position and cargo only, so trucks whose jobs had parted
   showed as a desync a hundred ticks or more later, out of the report's reach. A
