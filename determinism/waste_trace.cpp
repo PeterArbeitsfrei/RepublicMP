@@ -151,64 +151,9 @@ static unsigned long long g_knownTick = 0;
 static unsigned g_snapshot = 0;
 static thread_local bool t_inSearch = false;
 
-// What 19cd70 answers inside a search (the resource a candidate slot is taken for):
-// the PCs' searches of 2026-11-08 took one building for different resources with
-// every slot read alike from outside.
-struct PickNote {
-    unsigned long long tick;
-    int site, slot;   // the building and its slot, -1 when not one of the office's
-    unsigned aboveBits;
-    int result;
-};
-#define PICK_NOTES 16384
-static PickNote g_picks[PICK_NOTES];
-static unsigned long long g_pickCount = 0;
-static U64 g_searchOffice = 0;
-
-static U64 Q(U64 at);
-static int ResourceIndex(U64 resource);
-typedef U64 (*PickFn)(U64 world, U64 slot, float above);
-static PickFn o_pick = nullptr;
-
-// The office's building and slot a slot belongs to.
-static void FindSlot(U64 office, U64 slot, int* site, int* index)
-{
-    *site = *index = -1;
-    __try {
-        U64 b = office ? Q(office + OFFICE_SITES) : 0, e = office ? Q(office + OFFICE_SITES + 8) : 0;
-        for (unsigned i = 0; b && b + (U64)i * 8 < e && i < MAX_LISTED; i++) {
-            U64 building = Q(b + (U64)i * 8);
-            if (!building) continue;
-            U64 first = Q(building + SLOTS), last = Q(building + SLOTS + 8);
-            if (slot >= first && slot < last && (slot - first) % SLOT_BYTES == 0) {
-                *site = *(int*)building;
-                *index = (int)((slot - first) / SLOT_BYTES);
-                return;
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-static U64 HookedPick(U64 world, U64 slot, float above)
-{
-    U64 r = o_pick(world, slot, above);
-    if (t_inSearch) {
-        PickNote& n = g_picks[g_pickCount++ % PICK_NOTES];
-        n.tick = Determinism_StepCount();
-        FindSlot(g_searchOffice, slot, &n.site, &n.slot);
-        memcpy(&n.aboveBits, &above, 4);
-        n.result = ResourceIndex(r);
-    }
-    return r;
-}
-
 void WasteTrace_Bind(const ModHost* host)
 {
     ModHost_Bind(host);
-    // sub rsp,8 / xor r9d,r9d / mov [rsp+10h],rbx / xor r8b,r8b: no relative operand
-    static const BYTE expect[15] = { 0x48, 0x83, 0xEC, 0x08, 0x45, 0x33, 0xC9, 0x48, 0x89, 0x5C, 0x24, 0x10, 0x45, 0x32, 0xC0 };
-    InstallInlineHook(g_exeBase + SLOT_PICK_RVA, (void*)&HookedPick, (void**)&o_pick, expect, sizeof(expect), "waste trace: slot pick");
 }
 
 static U64 Q(U64 at) { return *(U64*)at; }
@@ -447,7 +392,7 @@ static unsigned SnapshotTrucks(unsigned long long tick)
 static void BeginNote(unsigned long long tick)
 {
     if (tick < g_lastTick) {
-        g_count = g_askedCount = g_changeCount = g_slotCount = g_pickCount = 0;
+        g_count = g_askedCount = g_changeCount = g_slotCount = 0;
         EnterCriticalSection(&g_lock);
         g_known.clear();
         LeaveCriticalSection(&g_lock);
@@ -551,7 +496,6 @@ U64 WasteTrace_FindWaste(U64 world, U64 office, float capacity, U64 list, unsign
         NoteSlots(n.tick, world, office);
         n.mxcsr = _mm_getcsr();
         n.inStep = Determinism_InStepFrame() ? 1 : 0;
-        g_searchOffice = office;
         t_inSearch = true;
     }
     U64 r = ((FindWasteFn)(g_exeBase + FIND_WASTE_RVA))(world, office, capacity, list, flag, resource, list2);
@@ -712,16 +656,6 @@ void WasteTrace_Dump(unsigned long long tick)
         if (a.tick > tick || a.tick + HISTORY_DUMPED <= tick) continue;
         if (a.taken == 1) Logf("republicmp  WASTE_TRACE: tick %llu building %d resource %d: job taken by truck %d", a.tick, a.building, a.resource, a.truck);
         else Logf("republicmp  WASTE_TRACE: tick %llu building %d resource %d: %s", a.tick, a.building, a.resource, a.taken == 2 ? "refused by the office guard" : "job free");
-    }
-
-    first = g_pickCount > PICK_NOTES ? g_pickCount - PICK_NOTES : 0;
-    for (unsigned long long i = first; i < g_pickCount; i++) {
-        const PickNote& pk = g_picks[i % PICK_NOTES];
-        if (pk.tick > tick || pk.tick + HISTORY_DUMPED <= tick) continue;
-        float above;
-        memcpy(&above, &pk.aboveBits, 4);
-        Logf("republicmp  WASTE_TRACE: tick %llu in the search: building %d slot %d taken for resource %d (19cd70, above %.9g)",
-             pk.tick, pk.site, pk.slot, pk.result, above);
     }
 
     first = g_slotCount > SLOT_NOTES ? g_slotCount - SLOT_NOTES : 0;

@@ -173,11 +173,49 @@ static bool HookedLookup(void* context, BYTE* building, void* resource)
     return taken;
 }
 
+// 19f5f0 touches no XMM register, and its callers count on that: 19e330 keeps the
+// best fill so far in xmm3 across the call (19e73f movaps xmm6, xmm3) and 0 in xmm5,
+// 19e750 its limits in xmm4 and xmm5. HookedLookup, plain C++ (vectors, sorting,
+// copies), left them holding whatever it last used, pointers' bits among them, which
+// differ between PCs: the waste searches picked differently on each PC, a desync
+// from the first search after a load (found 2026-11-08). The hook is reached through
+// this stub, which gives xmm0-5 back as they were; the integer registers 19f5f0
+// itself changes as it likes.
+static const BYTE kKeepXmmHead[] = {
+    0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, // sub rsp, 88h: shadow space and six XMM, 16-aligned
+    0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20,       // movdqu [rsp+20h], xmm0
+    0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30,       // movdqu [rsp+30h], xmm1
+    0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40,       // movdqu [rsp+40h], xmm2
+    0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,       // movdqu [rsp+50h], xmm3
+    0xF3, 0x0F, 0x7F, 0x64, 0x24, 0x60,       // movdqu [rsp+60h], xmm4
+    0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x70,       // movdqu [rsp+70h], xmm5
+    0x48, 0xB8 };                             // mov rax, imm64 (the hook)
+static const BYTE kKeepXmmTail[] = {
+    0xFF, 0xD0,                               // call rax
+    0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20,       // movdqu xmm0, [rsp+20h]
+    0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30,       // movdqu xmm1, [rsp+30h]
+    0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40,       // movdqu xmm2, [rsp+40h]
+    0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50,       // movdqu xmm3, [rsp+50h]
+    0xF3, 0x0F, 0x6F, 0x64, 0x24, 0x60,       // movdqu xmm4, [rsp+60h]
+    0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x70,       // movdqu xmm5, [rsp+70h]
+    0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00, // add rsp, 88h
+    0xC3 };                                   // ret (al: the hook's answer)
+
 bool OfficeGuard_Install()
 {
     // Four stack saves and push r14, complete instructions, no RIP operands.
     static const BYTE expected[22] = { 0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,
                                       0x89,0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20,0x41,0x56 };
-    return InstallInlineHook(g_exeBase + LOOKUP_RVA, (void*)&HookedLookup, (void**)&o_lookup,
+    const size_t size = sizeof(kKeepXmmHead) + 8 + sizeof(kKeepXmmTail);
+    BYTE* stub = AllocNear(g_exeBase + LOOKUP_RVA, size);
+    DWORD old;
+    if (!stub || !VirtualProtect(stub, size, PAGE_EXECUTE_READWRITE, &old)) return false;
+    void* hook = (void*)&HookedLookup;
+    memcpy(stub, kKeepXmmHead, sizeof(kKeepXmmHead));
+    memcpy(stub + sizeof(kKeepXmmHead), &hook, 8);
+    memcpy(stub + sizeof(kKeepXmmHead) + 8, kKeepXmmTail, sizeof(kKeepXmmTail));
+    VirtualProtect(stub, size, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), stub, size);
+    return InstallInlineHook(g_exeBase + LOOKUP_RVA, stub, (void**)&o_lookup,
                              expected, sizeof(expected), "republicmp linked office lookup");
 }

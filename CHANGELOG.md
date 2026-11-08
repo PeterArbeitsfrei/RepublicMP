@@ -52,6 +52,12 @@ build (the build check refuses another DLL).
   site's worker at a point read from before the start of the piece's points
   on some stages, which is whatever the memory held on that PC. The worker now
   stands at the piece's first point.
+- **Fix: waste trucks parted the games** - the mod's guard on the game's "is this
+  job taken" check (19f5f0, since 0.7.2) left the processor's XMM registers changed,
+  and the game's waste searches keep their best candidate in them across that call.
+  What the guard left there differed between PCs, so a search picked a different
+  building or resource on each, often in the first seconds after a load. The guard
+  now gives the registers back as they were.
 - **Fix: commands lost after a re-sync** - a re-sync that cut off a command on its
   way (terrain and brush strokes above all) left it waiting, and it entered the
   next session with its old tick. A player then made none of the host's commands
