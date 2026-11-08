@@ -14,8 +14,11 @@ typedef unsigned __int64 U64;
 #define SLOT_PICK_RVA 0x19CD70     // (world, slot, above): the resource to take
 #define SMALL_AMOUNT 9.99999975e-05f // 909a8c, what 19e330 gives 4291e0
 #define FULL_RATIO 1.0f            // 909f58
-#define SLOT_NOTES 32768
-#define SLOTS_PER_SEARCH 128
+#define SLOT_NOTES 262144
+#define SLOTS_PER_SEARCH 2048
+#define LIST_NOTED 16
+#define WORLD_KINDS_FIRST 0xC388  // the world's resource pointers the waste code compares (c388..c408)
+#define WORLD_KINDS_LAST 0xC408
 #define FIND_UNLOAD_RVA 0x19E750
 #define WORLD_RVA 0x9D4F10
 #define RESOURCES_OFFSET 0xC2B0
@@ -75,6 +78,7 @@ struct Note {
     int inStep;      // the search ran in a tick's frame
     int again;       // kind 0: the building the same search answers right after, -3 not asked
     int againResource;
+    int lists[2], listEntries[2][LIST_NOTED]; // kind 0: the two lists' resources
 };
 
 // One waste slot of the office's buildings as 19e330 judges it, read just before
@@ -160,15 +164,34 @@ static int BuildingId(U64 building)
     }
 }
 
+// A resource by its place in the world's list: -1 none, -3 a pointer outside the
+// list (the searches compare pointers, so two such are not the same resource).
 static int ResourceIndex(U64 resource)
 {
     __try {
         U64 first = Q((U64)(g_exeBase + WORLD_RVA + RESOURCES_OFFSET));
-        if (!resource || resource < first || (resource - first) % RESOURCE_BYTES) return -1;
+        U64 end = Q((U64)(g_exeBase + WORLD_RVA + RESOURCES_OFFSET + 8));
+        if (!resource) return -1;
+        if (resource < first || resource >= end || (resource - first) % RESOURCE_BYTES) return -3;
         return (int)((resource - first) / RESOURCE_BYTES);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -2;
     }
+}
+
+// A list of resource pointers, each as ResourceIndex says; how many it holds.
+static int NoteResourceList(U64 list, int* out)
+{
+    int n = 0;
+    __try {
+        if (!list) return -1;
+        U64 p = Q(list), e = Q(list + 8);
+        for (; p && p < e && n < MAX_LISTED; p += 8, n++)
+            if (n < LIST_NOTED) out[n] = ResourceIndex(Q(p));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -2;
+    }
+    return n;
 }
 
 // What the search reads: every waste slot's entries of the office's buildings, to the bit.
@@ -458,6 +481,8 @@ U64 WasteTrace_FindWaste(U64 world, U64 office, float capacity, U64 list, unsign
         n.listHash = 2166136261u;
         HashResourceList(n.listHash, list);
         HashResourceList(n.listHash, list2);
+        n.lists[0] = NoteResourceList(list, n.listEntries[0]);
+        n.lists[1] = NoteResourceList(list2, n.listEntries[1]);
         n.truckHash = SnapshotTrucks(n.tick);
         NoteSlots(n.tick, world, office);
         n.mxcsr = _mm_getcsr();
@@ -561,6 +586,26 @@ static const char* TruckLine(const TruckJob& j, char* out, size_t size)
     return out;
 }
 
+// The world's resource pointers the waste code compares, each as ResourceIndex
+// says, and how far from the list's start (heap layouts differ between PCs).
+static void LogWorldPointers()
+{
+    __try {
+        U64 world = (U64)(g_exeBase + WORLD_RVA);
+        U64 firstResource = Q(world + RESOURCES_OFFSET), endResource = Q(world + RESOURCES_OFFSET + 8);
+        char text[512];
+        int used = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llu resources;", (endResource - firstResource) / RESOURCE_BYTES);
+        for (unsigned at = WORLD_KINDS_FIRST; at <= WORLD_KINDS_LAST && used > 0; at += 8) {
+            U64 p = Q(world + at);
+            used += _snprintf_s(text + used, sizeof(text) - used, _TRUNCATE, " +%X %d", at, ResourceIndex(p));
+            if (p && ResourceIndex(p) == -3)
+                used += _snprintf_s(text + used, sizeof(text) - used, _TRUNCATE, "(%+lld)", (long long)(p - firstResource));
+        }
+        Logf("republicmp  WASTE_TRACE: the world's resource pointers: %s", text);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void WasteTrace_Dump(unsigned long long tick)
 {
     if (!g_count) {
@@ -583,6 +628,18 @@ void WasteTrace_Dump(unsigned long long tick)
                  n.mxcsr, n.inStep);
     }
     Logf("republicmp  WASTE_TRACE: %d search(es) in the ticks before %llu, %llu since the load", written, tick, g_count);
+    for (unsigned long long i = first; i < g_count; i++) {
+        const Note& n = g_notes[i % NOTES];
+        if (n.kind != 0 || n.tick > tick || n.tick + NOTES_DUMPED <= tick) continue;
+        char text[2][LIST_NOTED * 6 + 16];
+        for (int k = 0; k < 2; k++) {
+            int used = _snprintf_s(text[k], sizeof(text[k]), _TRUNCATE, "%d:", n.lists[k]);
+            for (int j = 0; j < n.lists[k] && j < LIST_NOTED && used > 0; j++)
+                used += _snprintf_s(text[k] + used, sizeof(text[k]) - used, _TRUNCATE, " %d", n.listEntries[k][j]);
+        }
+        Logf("republicmp  WASTE_TRACE: tick %llu office %d's lists: takes %s; skips %s", n.tick, n.subject, text[0], text[1]);
+    }
+    LogWorldPointers();
 
     first = g_askedCount > ASKED_NOTES ? g_askedCount - ASKED_NOTES : 0;
     for (unsigned long long i = first; i < g_askedCount; i++) {

@@ -84,8 +84,9 @@ build (the build check refuses another DLL).
 - **Desync reports** - a desync's money trace covers a whole check interval and
   shows both republics' accounts per tick. The waste trucks' job searches are in
   the report (`WASTE_TRACE`): what each answered and read, which jobs it found
-  taken and by which truck, each change of a truck's job, and each waste slot as
-  the search judges it. The log also lists, every 300 ticks, the construction
+  taken and by which truck, each change of a truck's job, each waste slot as the
+  search judges it, the lists of resources it is given and the world's resource
+  pointers it compares. The log also lists, every 300 ticks, the construction
   sites paid with money or with a progress below 0.
 - **The waste trucks' jobs are compared too** (`waste trucks' jobs`) - the games'
   check covered a truck's position and cargo only, so trucks whose jobs had parted
