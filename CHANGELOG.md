@@ -108,6 +108,11 @@ build (the build check refuses another DLL).
   the building's republic. The loan windows show and count your own loans only.
   What is left without an owner is split in two and logged. A save of a session
   keeps both accounts when it is loaded and hosted again.
+- **Fix: a vehicle's sale paid both republics** - the game sells a vehicle on the
+  frame after the command, which in a session was a frame between ticks: each PC
+  took the money for its own player, and both republics got the whole price. Sales
+  (and the other deferred removals) now wait for the next tick, and the money goes
+  to the republic the vehicle belongs to.
 - **Each republic sees its own citizens** - the top bar's happiness, health and
   food, the citizens and education panels and the population window averaged
   every citizen on the map. They now count the player's own half only: a
