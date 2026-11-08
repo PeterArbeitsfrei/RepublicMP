@@ -125,6 +125,9 @@ static int InstallHooks()
     Logf("republicmp  road commit hook: %d%s", okRoadCommit,
          okRoadCommit ? "" : " - infrastructure will NOT be synced");
 
+    bool okArea = LocalBuilds_InstallAreaUpgrade();
+    Logf("republicmp  area upgrade hook: %d%s", okArea, okArea ? "" : " - Shift upgrades will NOT be synced");
+
     // The sync screen relies on these to actually stop the game's input.
     bool okInput = InstallInputBlockHooks();
     Logf("republicmp  input block hooks: %d%s", okInput, okInput ? "" : " - the join screen will NOT fully lock input");

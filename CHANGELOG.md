@@ -58,12 +58,17 @@ build (the build check refuses another DLL).
   What the guard left there differed between PCs, so a search picked a different
   building or resource on each, often in the first seconds after a load. The guard
   now gives the registers back as they were.
-- **Fix: upgrading a road with Shift** - an upgrade along a whole path gave each
-  segment its own old type instead of the new one, so the road was laid again as
-  a construction site of what it already was, on every PC. Each segment now gets
-  the type the game's own commit gives it: the new type for an upgrade, its own
-  for a one-way direction drag. The log now names, for each upgrade, the type and
-  direction it gives and the range of its first piece.
+- **Fix: upgrading a road with Shift parted the games at once** - Shift + drag
+  upgrades every piece inside a rectangle; the game re-types them itself on the
+  release, not through the drag commit RepublicMP carries, so only the clicking
+  PC got the new road and its construction sites. In a session the pieces now go
+  as upgrade commands, made on every PC.
+- **Fix: an upgrade along a found path** - it gave each segment its own old type
+  instead of the new one, so the road was laid again as a construction site of
+  what it already was, on every PC. Each segment now gets the type the game's own
+  commit gives it: the new type for an upgrade, its own for a one-way direction
+  drag. The log now names, for each upgrade, the type and direction it gives and
+  the range of its first piece.
 - **Fix: commands lost after a re-sync** - a re-sync that cut off a command on its
   way (terrain and brush strokes above all) left it waiting, and it entered the
   next session with its old tick. A player then made none of the host's commands
@@ -104,7 +109,10 @@ build (the build check refuses another DLL).
   sites paid with money or with a progress below 0. A vehicle desync's report
   has each vehicle's fields every 5 ticks for the last 60 (a digest line per
   vehicle, the fields of moving rail vehicles), so two reports show the tick and
-  the field a vehicle parted on.
+  the field a vehicle parted on. Every building object made in a session is
+  logged with its callers (`BUILDING_MADE`, 200 per load): a road piece drawn
+  without its construction site got one on the drawing PC only, some ticks
+  later and from no command.
 - **Fix: a desync from a vehicle with no position** - a small plane once held the
   bits of a pointer where its position belongs, a different one on each PC, and
   the games' check called that a desync. A position that is no place on the map

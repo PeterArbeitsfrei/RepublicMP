@@ -4,6 +4,7 @@
 #include "determinism.h"
 #include "../core/profile.h"
 #include "../core/guard.h"
+#include "../lockstep/commands.h"
 #include <vector>
 #include <unordered_map>
 #include <math.h>
@@ -63,8 +64,15 @@ void SiteWatch_SetOn(bool on)
     Logf("republicmp  SITE_WATCH: %s", on ? "on - construction sites changed outside a tick are logged" : "off");
 }
 
+// Every building object made in a session is logged with its callers, the watch
+// on or off (few are made): on 2026-11-08 a road piece left without its site
+// got one on the drawing PC only, some ticks after its command, from no command.
+#define MADE_LIMIT 200
+static volatile LONG g_madeLines = 0;
+
 void SiteWatch_Reset()
 {
+    InterlockedExchange(&g_madeLines, 0);
     if (!g_on) return;
     LockScope lock(g_watchLock);
     g_sites.clear();
@@ -290,6 +298,17 @@ static BYTE* HookedMake(BYTE* memory)
             StackText(_ReturnAddress(), stack, sizeof(stack));
             Logf("republicmp  SITE_WATCH: tick %llu (%s frame, thread %lu): building object %p made; stack:%s",
                  Determinism_StepCount(), Determinism_IsStepFrame() ? "tick" : "held", GetCurrentThreadId(), b, stack);
+        }
+    } else if (Determinism_IsActive() && !Determinism_WorldLoading()) {
+        LONG n = InterlockedIncrement(&g_madeLines);
+        if (n <= MADE_LIMIT) {
+            char stack[STACK_FRAMES * 20];
+            StackText(_ReturnAddress(), stack, sizeof(stack));
+            Logf("republicmp  BUILDING_MADE: tick %llu (%s frame, %s, thread %lu): object %p; stack:%s", Determinism_StepCount(),
+                 Determinism_IsStepFrame() ? "tick" : "held", Commands_Applying() ? "in a command" : "no command",
+                 GetCurrentThreadId(), b, stack);
+        } else if (n == MADE_LIMIT + 1) {
+            Logf("republicmp  BUILDING_MADE: %d lines - no more until the next load", MADE_LIMIT);
         }
     }
     return b;
