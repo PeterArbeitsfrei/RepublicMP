@@ -1400,14 +1400,22 @@ static bool Readable(const BYTE* p)
     }
 }
 
-// Only the network queue 996ff0 takes a coloured entry's material; the others may hold meshes without one.
+// A coloured entry's material (+cc >= 0): the network queue 996ff0 takes it (58c774), and so
+// does the buildings' 997020 at 58d78c, straight into C3D_MATERIAL::SaveOriginalValues - a
+// player's game ended there with an empty material (C3DDLL64+9e0d0, reading 8, on 2026-11-08).
+// The other queues may hold meshes without one.
+static bool QueueTakesMaterial(unsigned queue)
+{
+    return queue == 0x996FF0 || queue == 0x997020;
+}
+
 static bool DrawEntryGood(unsigned queue, const BYTE* entry)
 {
     const BYTE* mesh = *(const BYTE**)(entry + 0xC0);
     if (!Readable(mesh) || !Readable(mesh + 0x198)) return false;
     const BYTE* parts = *(const BYTE**)(mesh + 0x58);
     if (parts && !Readable(parts)) return false;
-    if (queue == 0x996FF0 && *(int*)(entry + 0xCC) >= 0 && !Readable(*(const BYTE**)(mesh + 0x190))) return false;
+    if (QueueTakesMaterial(queue) && *(int*)(entry + 0xCC) >= 0 && !Readable(*(const BYTE**)(mesh + 0x190))) return false;
     return true;
 }
 

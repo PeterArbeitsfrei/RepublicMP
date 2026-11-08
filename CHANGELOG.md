@@ -45,7 +45,9 @@ build (the build check refuses another DLL).
 
 - **Fix: a crash after a re-sync when a building is picked up** - the draw queues
   kept meshes that were already freed. An entry whose mesh does not read as one is
-  now left out of the frame's drawing, and the log says where it is.
+  now left out of the frame's drawing, and the log says where it is. The buildings'
+  queue is checked for an empty material too: a game ended there in
+  `C3D_MATERIAL::SaveOriginalValues` (`C3DDLL64.dll+0x9E0D0`).
 - **Fix: "citizens" desyncs around construction sites** - the game placed a
   site's worker at a point read from before the start of the piece's points
   on some stages, which is whatever the memory held on that PC. The worker now
