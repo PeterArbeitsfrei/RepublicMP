@@ -268,6 +268,15 @@ static bool FillUpgrade(__int64 manager, int category, NetUpgradeMsg& m)
         p.flag39c = dirFlag;
         m.pieceCount = 1;
     } else {
+        // The type each segment is given, by the commit's own rule (518f2a..518fbb):
+        // a direction drag (+0x39c 0, or 1 with its per-segment bits) keeps each
+        // segment's type and variant; any other - an upgrade, -1 - gives every
+        // segment the drag's (+0x394, +0x398). Each segment's own type went for
+        // every drag until 2026-11-08: a Shift upgrade re-laid every segment of
+        // the path as a construction site of its old type.
+        bool keepOwn = dirFlag == 0 || dirFlag == 1;
+        int dragType = *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET);
+        int dragVariant = *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET);
         int idx = *(int*)(manager + MGR_UPG_PATH_INDEX_OFFSET);
         char* listBegin = *(char**)(manager + MGR_UPG_PATHS_BEGIN_OFFSET);
         char* listEnd = *(char**)(manager + MGR_UPG_PATHS_END_OFFSET);
@@ -284,8 +293,8 @@ static bool FillUpgrade(__int64 manager, int category, NetUpgradeMsg& m)
             if (!FillUpgradePiece(seg, &m.pieces[n])) continue;
             m.pieces[n].rangeStart = -1;
             m.pieces[n].rangeEnd = m.pieces[n].segPointCount;
-            m.pieces[n].oldType = *(int*)(seg + SEG_TYPE_OFFSET);
-            m.pieces[n].oldVariant = *(int*)(seg + SEG_VARIANT_OFFSET);
+            m.pieces[n].oldType = keepOwn ? *(int*)(seg + SEG_TYPE_OFFSET) : dragType;
+            m.pieces[n].oldVariant = keepOwn ? *(int*)(seg + SEG_VARIANT_OFFSET) : dragVariant;
             segs[n++] = seg;
         }
         // One-way direction per segment: the commit derives it from a path
@@ -600,9 +609,12 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
             if (FillUpgrade(manager, category, m)) {
                 m.mode = BuildMode_Read();
                 // What the tool chose: one piece or a whole path (Ctrl with the cancel tool should be the whole road).
-                Logf("republicmp  LOCKSTEP: upgrade of %d piece(s) (multi %d, type %d, Ctrl %d)", m.pieceCount,
-                     *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET), m.newType,
-                     InputBlock_ButtonDown(BUILDING_NO_LINKS_BINDING) || *(g_exeBase + 0xA54BAD) ? 1 : 0);
+                Logf("republicmp  LOCKSTEP: upgrade of %d piece(s) (multi %d, type %d, Ctrl %d) - gives type %d/%d, direction %d, first piece range (%d,%d)/%d",
+                     m.pieceCount, *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET), m.newType,
+                     InputBlock_ButtonDown(BUILDING_NO_LINKS_BINDING) || *(g_exeBase + 0xA54BAD) ? 1 : 0,
+                     *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET), *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET),
+                     *(int*)(manager + MGR_UPG_DIR_OFFSET), m.pieces[0].rangeStart, m.pieces[0].rangeEnd,
+                     m.pieces[0].segPointCount);
                 Commands_Submit(LS_CMD_UPGRADE, &m, sizeof(m));
             } else {
                 NoteCommitSkip(category, "lockstep: the upgrade piece cannot be read - made nowhere (type, multi, path index)",

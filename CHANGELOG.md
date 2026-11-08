@@ -58,6 +58,12 @@ build (the build check refuses another DLL).
   What the guard left there differed between PCs, so a search picked a different
   building or resource on each, often in the first seconds after a load. The guard
   now gives the registers back as they were.
+- **Fix: upgrading a road with Shift** - an upgrade along a whole path gave each
+  segment its own old type instead of the new one, so the road was laid again as
+  a construction site of what it already was, on every PC. Each segment now gets
+  the type the game's own commit gives it: the new type for an upgrade, its own
+  for a one-way direction drag. The log now names, for each upgrade, the type and
+  direction it gives and the range of its first piece.
 - **Fix: commands lost after a re-sync** - a re-sync that cut off a command on its
   way (terrain and brush strokes above all) left it waiting, and it entered the
   next session with its old tick. A player then made none of the host's commands
