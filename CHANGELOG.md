@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.8.1
+
+Fixes for the desyncs testers met most: waste trucks, upgrading roads with Shift,
+a vehicle's sale, and a plane with no position. Linux players can run the mod
+through Proton. Protocol 83 as in 0.8.0, but every player needs this build (the
+build check refuses another DLL).
+
+**Fixes**
+
+- **Fix: waste trucks parted the games** - the mod's guard on the game's "is this
+  job taken" check (since 0.7.2) left the processor's XMM registers changed, and
+  the game's waste searches keep their best candidate in them across that call.
+  What the guard left there differed between PCs, so a search picked a different
+  building or resource on each, often in the first seconds after a load. The guard
+  now gives the registers back as they were. In two long test sessions on the
+  testers' save no waste truck parted any more.
+- **Fix: upgrading a road with Shift parted the games at once** - Shift + drag
+  upgrades every piece inside a rectangle; the game re-types them itself on the
+  release, not through the drag commit RepublicMP carries, so only the clicking
+  PC got the new road and its construction sites. In a session the pieces now go
+  as upgrade commands, made on every PC.
+- **Fix: an upgrade along a found path** - it gave each segment its own old type
+  instead of the new one, so the road was laid again as a construction site of
+  what it already was, on every PC. Each segment now gets the type the game's own
+  commit gives it: the new type for an upgrade, its own for a one-way direction
+  drag.
+- **Fix: a vehicle's sale paid both republics** - the game sells a vehicle on the
+  frame after the command, which in a session was a frame between ticks: each PC
+  took the money for its own player, and both republics got the whole price. Sales
+  (and the other deferred removals) now wait for the next tick, and the money goes
+  to the republic the vehicle belongs to.
+- **Fix: a desync from a vehicle with no position** - a small plane once held the
+  bits of a pointer where its position belongs, a different one on each PC, and
+  the games' check called that a desync. A position that is no place on the map
+  (not a number, or beyond 100 km) is no longer compared.
+- **Fix: a crash in `C3D_MATERIAL::SaveOriginalValues`** (`C3DDLL64.dll+0x9E0D0`) -
+  the buildings' draw queue is checked for an empty material too.
+
+**Linux (Proton)**
+
+- **The proxy works under Wine** - it now loads the system's own XInput from the
+  system folder instead of forwarding through a Windows-only path, which Wine
+  does not resolve. Proton prefers its built-in `xinput9_1_0`, so add this to the
+  game's launch options in Steam:
+  `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%`
+  Put both DLLs next to `SOVIET64.exe` and start the game normally; the mod does
+  not load as a mod loader plugin. Tested with Wine 10 (Debian 13): the mod
+  starts; a whole session under Proton is not tried yet.
+
+**Desync reports**
+
+- The waste trucks' report also lists the resources each search is given and the
+  world's resource pointers it compares.
+- A vehicle desync's report has each vehicle's fields every 5 ticks for the last
+  60 (a digest line per vehicle, the fields of moving rail vehicles), so two
+  reports show the tick and the field a vehicle parted on.
+- `VEHICLE_WATCH` names the moment a vehicle's position stops being a place on
+  the map, with what the vehicle was doing.
+- `BUILDING_MADE` logs every building object made in a session with its callers
+  (200 per load).
+- Each road upgrade logs the type and direction it gives and the range of its
+  first piece.
+
+**Known problems**
+
+- A train can drift between PCs (seen twice: a centimetre, then half a metre);
+  the new vehicle history in the report is there to find where it starts.
+- A building's access road can differ in the last bits of its points between PCs
+  (a `clock/money` desync until a re-sync).
+- Republics: a construction site can be left paying with money with a progress
+  below 0; an access road the building tool lays can still reach the other
+  republic.
+
 ## 0.8.0
 
 The mod no longer needs a loader: it starts through its own `xinput9_1_0.dll`.
@@ -19,11 +92,6 @@ build (the build check refuses another DLL).
   `RepublicMP\RepublicMP.profile.ini`, in the game's folder. The nick and the
   settings start from the defaults once, unless the old file is moved there.
   `imgui.ini` moved to the same folder by itself.
-- **Linux (Proton)** - the proxy now loads the system's own XInput from the
-  system folder instead of forwarding through a Windows-only path, so it can
-  work under Wine. Proton prefers its built-in `xinput9_1_0`: add
-  `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%` to the game's launch options in
-  Steam. The mod does not load as a mod loader plugin.
 
 **Tools and purchases**
 
@@ -50,30 +118,11 @@ build (the build check refuses another DLL).
 
 - **Fix: a crash after a re-sync when a building is picked up** - the draw queues
   kept meshes that were already freed. An entry whose mesh does not read as one is
-  now left out of the frame's drawing, and the log says where it is. The buildings'
-  queue is checked for an empty material too: a game ended there in
-  `C3D_MATERIAL::SaveOriginalValues` (`C3DDLL64.dll+0x9E0D0`).
+  now left out of the frame's drawing, and the log says where it is.
 - **Fix: "citizens" desyncs around construction sites** - the game placed a
   site's worker at a point read from before the start of the piece's points
   on some stages, which is whatever the memory held on that PC. The worker now
   stands at the piece's first point.
-- **Fix: waste trucks parted the games** - the mod's guard on the game's "is this
-  job taken" check (19f5f0, since 0.7.2) left the processor's XMM registers changed,
-  and the game's waste searches keep their best candidate in them across that call.
-  What the guard left there differed between PCs, so a search picked a different
-  building or resource on each, often in the first seconds after a load. The guard
-  now gives the registers back as they were.
-- **Fix: upgrading a road with Shift parted the games at once** - Shift + drag
-  upgrades every piece inside a rectangle; the game re-types them itself on the
-  release, not through the drag commit RepublicMP carries, so only the clicking
-  PC got the new road and its construction sites. In a session the pieces now go
-  as upgrade commands, made on every PC.
-- **Fix: an upgrade along a found path** - it gave each segment its own old type
-  instead of the new one, so the road was laid again as a construction site of
-  what it already was, on every PC. Each segment now gets the type the game's own
-  commit gives it: the new type for an upgrade, its own for a one-way direction
-  drag. The log now names, for each upgrade, the type and direction it gives and
-  the range of its first piece.
 - **Fix: commands lost after a re-sync** - a re-sync that cut off a command on its
   way (terrain and brush strokes above all) left it waiting, and it entered the
   next session with its old tick. A player then made none of the host's commands
@@ -108,22 +157,9 @@ build (the build check refuses another DLL).
 - **Desync reports** - a desync's money trace covers a whole check interval and
   shows both republics' accounts per tick. The waste trucks' job searches are in
   the report (`WASTE_TRACE`): what each answered and read, which jobs it found
-  taken and by which truck, each change of a truck's job, each waste slot as the
-  search judges it, the lists of resources it is given and the world's resource
-  pointers it compares. The log also lists, every 300 ticks, the construction
-  sites paid with money or with a progress below 0. A vehicle desync's report
-  has each vehicle's fields every 5 ticks for the last 60 (a digest line per
-  vehicle, the fields of moving rail vehicles), so two reports show the tick and
-  the field a vehicle parted on. Every building object made in a session is
-  logged with its callers (`BUILDING_MADE`, 200 per load): a road piece drawn
-  without its construction site got one on the drawing PC only, some ticks
-  later and from no command.
-- **Fix: a desync from a vehicle with no position** - a small plane once held the
-  bits of a pointer where its position belongs, a different one on each PC, and
-  the games' check called that a desync. A position that is no place on the map
-  (not a number, or beyond 100 km) is no longer compared, and the log names the
-  moment a vehicle's position stops being one (`VEHICLE_WATCH`), with what the
-  vehicle was doing.
+  taken and by which truck, each change of a truck's job, and each waste slot as
+  the search judges it. The log also lists, every 300 ticks, the construction
+  sites paid with money or with a progress below 0.
 - **The waste trucks' jobs are compared too** (`waste trucks' jobs`) - the games'
   check covered a truck's position and cargo only, so trucks whose jobs had parted
   showed as a desync a hundred ticks or more later, out of the report's reach. A
@@ -142,11 +178,6 @@ build (the build check refuses another DLL).
   the building's republic. The loan windows show and count your own loans only.
   What is left without an owner is split in two and logged. A save of a session
   keeps both accounts when it is loaded and hosted again.
-- **Fix: a vehicle's sale paid both republics** - the game sells a vehicle on the
-  frame after the command, which in a session was a frame between ticks: each PC
-  took the money for its own player, and both republics got the whole price. Sales
-  (and the other deferred removals) now wait for the next tick, and the money goes
-  to the republic the vehicle belongs to.
 - **Each republic sees its own citizens** - the top bar's happiness, health and
   food, the citizens and education panels and the population window averaged
   every citizen on the map. They now count the player's own half only: a
