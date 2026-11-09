@@ -19,6 +19,11 @@ build (the build check refuses another DLL).
   `RepublicMP\RepublicMP.profile.ini`, in the game's folder. The nick and the
   settings start from the defaults once, unless the old file is moved there.
   `imgui.ini` moved to the same folder by itself.
+- **Linux (Proton)** - the proxy now loads the system's own XInput from the
+  system folder instead of forwarding through a Windows-only path, so it can
+  work under Wine. Proton prefers its built-in `xinput9_1_0`: add
+  `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%` to the game's launch options in
+  Steam. The mod does not load as a mod loader plugin.
 
 **Tools and purchases**
 
