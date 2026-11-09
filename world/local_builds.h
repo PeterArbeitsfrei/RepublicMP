@@ -58,6 +58,9 @@ bool LocalBuilds_PlacementPress();
 bool LocalBuilds_PlacementRefusedHere();
 // The bulldozer ("terrain_demolish") is the selected tool.
 bool LocalBuilds_IsDemolishToolActive();
+// Shift + drag area upgrade (214530): in a session its re-types become upgrade
+// commands. Install once at startup.
+bool LocalBuilds_InstallAreaUpgrade();
 
 void LocalBuilds_BeginBuildingPlacement();
 void LocalBuilds_EndBuildingPlacement();

@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.8.1
+
+Fixes for the desyncs testers met most: waste trucks, upgrading roads with Shift,
+a vehicle's sale, and a plane with no position. Linux players can run the mod
+through Proton. Protocol 83 as in 0.8.0, but every player needs this build (the
+build check refuses another DLL).
+
+**Fixes**
+
+- **Fix: waste trucks parted the games** - the mod's guard on the game's "is this
+  job taken" check (since 0.7.2) left the processor's XMM registers changed, and
+  the game's waste searches keep their best candidate in them across that call.
+  What the guard left there differed between PCs, so a search picked a different
+  building or resource on each, often in the first seconds after a load. The guard
+  now gives the registers back as they were. In two long test sessions on the
+  testers' save no waste truck parted any more.
+- **Fix: upgrading a road with Shift parted the games at once** - Shift + drag
+  upgrades every piece inside a rectangle; the game re-types them itself on the
+  release, not through the drag commit RepublicMP carries, so only the clicking
+  PC got the new road and its construction sites. In a session the pieces now go
+  as upgrade commands, made on every PC.
+- **Fix: an upgrade along a found path** - it gave each segment its own old type
+  instead of the new one, so the road was laid again as a construction site of
+  what it already was, on every PC. Each segment now gets the type the game's own
+  commit gives it: the new type for an upgrade, its own for a one-way direction
+  drag.
+- **Fix: a vehicle's sale paid both republics** - the game sells a vehicle on the
+  frame after the command, which in a session was a frame between ticks: each PC
+  took the money for its own player, and both republics got the whole price. Sales
+  (and the other deferred removals) now wait for the next tick, and the money goes
+  to the republic the vehicle belongs to.
+- **Fix: a desync from a vehicle with no position** - a small plane once held the
+  bits of a pointer where its position belongs, a different one on each PC, and
+  the games' check called that a desync. A position that is no place on the map
+  (not a number, or beyond 100 km) is no longer compared.
+- **Fix: a crash in `C3D_MATERIAL::SaveOriginalValues`** (`C3DDLL64.dll+0x9E0D0`) -
+  the buildings' draw queue is checked for an empty material too.
+
+**Linux (Proton)**
+
+- **The proxy works under Wine** - it now loads the system's own XInput from the
+  system folder instead of forwarding through a Windows-only path, which Wine
+  does not resolve. Proton prefers its built-in `xinput9_1_0`, so add this to the
+  game's launch options in Steam:
+  `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%`
+  Put both DLLs next to `SOVIET64.exe` and start the game normally; the mod does
+  not load as a mod loader plugin. Tested with Wine 10 (Debian 13): the mod
+  starts; a whole session under Proton is not tried yet.
+
+**Desync reports**
+
+- The waste trucks' report also lists the resources each search is given and the
+  world's resource pointers it compares.
+- A vehicle desync's report has each vehicle's fields every 5 ticks for the last
+  60 (a digest line per vehicle, the fields of moving rail vehicles), so two
+  reports show the tick and the field a vehicle parted on.
+- `VEHICLE_WATCH` names the moment a vehicle's position stops being a place on
+  the map, with what the vehicle was doing.
+- `BUILDING_MADE` logs every building object made in a session with its callers
+  (200 per load).
+- Each road upgrade logs the type and direction it gives and the range of its
+  first piece.
+
+**Known problems**
+
+- A train can drift between PCs (seen twice: a centimetre, then half a metre);
+  the new vehicle history in the report is there to find where it starts.
+- A building's access road can differ in the last bits of its points between PCs
+  (a `clock/money` desync until a re-sync).
+- Republics: a construction site can be left paying with money with a progress
+  below 0; an access road the building tool lays can still reach the other
+  republic.
+
 ## 0.8.0
 
 The mod no longer needs a loader: it starts through its own `xinput9_1_0.dll`.

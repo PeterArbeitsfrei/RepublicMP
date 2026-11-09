@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <map>
 #include <tuple>
+#include <unordered_map>
+#include <string>
+#include <stddef.h>
 
 #define WORLD_RVA 0x9D4F10
 
@@ -137,6 +140,24 @@ static void MixJob(unsigned long long& h, BYTE* w, BYTE* v)
     }
 }
 
+// A vehicle position that is no place on the map. On 2026-11-08 a small plane
+// (passanger_small_2) held the bits of a heap pointer there on both PCs, a
+// different pointer on each (x and y one pointer's halves), and the hash called
+// it a desync: the game had copied it from freed memory, or never wrote it.
+#define MAP_LIMIT 100000.0f
+static bool PositionIsPlace(const float* p)
+{
+    for (int i = 0; i < 3; i++) {
+        unsigned bits;
+        memcpy(&bits, &p[i], 4);
+        unsigned exponent = (bits >> 23) & 0xFF;
+        if (exponent == 0xFF) return false;                    // inf, nan
+        if (exponent == 0 && (bits & 0x7FFFFF)) return false;  // denormal
+        if (p[i] > MAP_LIMIT || p[i] < -MAP_LIMIT) return false;
+    }
+    return true;
+}
+
 bool StateHash_Compute(StateSummary* out)
 {
     memset(out, 0, sizeof(*out));
@@ -187,7 +208,9 @@ bool StateHash_Compute(StateSummary* out)
             BYTE* v = vl[i];
             if (!v) { MixInt(out->hashVehicles, -1); continue; }
             MixInt(out->hashVehicles, *(int*)(v + VEH_INDEX_OFFSET));
-            Mix(out->hashVehicles, v + VEH_POS_OFFSET, 12);
+            // Not a place: whatever the bytes are, they are not the game's to compare.
+            if (PositionIsPlace((const float*)(v + VEH_POS_OFFSET))) Mix(out->hashVehicles, v + VEH_POS_OFFSET, 12);
+            else MixInt(out->hashVehicles, -2);
             MixEntries(out->hashVehicles, v + VEH_CARGO_OFFSET, out->cargoTotal);
             MixJob(out->hashJobs, w, v);
         }
@@ -212,6 +235,245 @@ bool StateHash_Compute(StateSummary* out)
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle watch: the moment a vehicle's position stops being a place
+// ---------------------------------------------------------------------------
+
+#define VEH_NODE_OFFSET 0xD60    // C3D_NODE: matrix +0 (translation row +0x30), position +0x80
+#define VEH_OUTSIDE_OFFSET 0x13D8
+#define VEH_OUTSIDE_FLAG 0x13E8
+#define TYPE_KIND_OFFSET 0x294   // 8 airplane, 10 helicopter
+#define WATCH_RAW 8              // qwords from +0xDC0
+#define WATCH_LINES 60
+#define VEH_SPEED_OFFSET 0xD24   // current speed (SoylentGreed's vehicles.md)
+#define VEH_TARGET_OFFSET 0xD28  // target speed
+#define VEH_EASE_OFFSET 0x1778   // eased toward a random number, at a rate from the speed
+#define HISTORY_EVERY 5
+#define HISTORY_KEPT 30          // 150 ticks: the report comes a few ticks after its hash
+#define HISTORY_DUMPED 12        // the 60 ticks up to the hash
+
+struct VehicleSnap {
+    BYTE* v;
+    int id, kind, state, pathAt;
+    long long path;
+    unsigned long long outside;
+    int outsideFlag;
+    float speed, target, ease;
+    float pos[3], row3[3];
+    unsigned long long raw[WATCH_RAW];
+    char type[MAX_NAME];
+};
+
+// One vehicle's fields; false when a read faulted.
+static bool SnapVehicle(BYTE* v, VehicleSnap* s)
+{
+    __try {
+        memset(s, 0, sizeof(*s));
+        s->v = v;
+        s->id = *(int*)(v + VEH_INDEX_OFFSET);
+        memcpy(s->pos, v + VEH_POS_OFFSET, 12);
+        memcpy(s->row3, v + VEH_NODE_OFFSET + 0x30, 12);
+        memcpy(s->raw, v + VEH_POS_OFFSET - 0x20, sizeof(s->raw));
+        s->state = *(int*)(v + VEH_STATE);
+        s->path = Count(v + VEH_PATH, 8);
+        s->pathAt = *(int*)(v + VEH_PATH_AT);
+        s->outside = *(unsigned long long*)(v + VEH_OUTSIDE_OFFSET);
+        s->outsideFlag = *(BYTE*)(v + VEH_OUTSIDE_FLAG);
+        s->speed = *(float*)(v + VEH_SPEED_OFFSET);
+        s->target = *(float*)(v + VEH_TARGET_OFFSET);
+        s->ease = *(float*)(v + VEH_EASE_OFFSET);
+        BYTE* type = *(BYTE**)(v + VEH_TYPE_OFFSET);
+        s->kind = type ? *(int*)(type + TYPE_KIND_OFFSET) : -1;
+        if (type) {
+            const char* name = (const char*)(type + VEH_TYPE_NAME);
+            int i = 0;
+            for (; i < MAX_NAME - 1 && name[i]; i++) s->type[i] = name[i];
+            s->type[i] = 0;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The vehicle list as it is now; false when it could not be read.
+static bool ListVehicles(BYTE*** list, long long* n)
+{
+    __try {
+        BYTE* w = g_exeBase + WORLD_RVA;
+        *n = Count(w + WORLD_VEHICLES_OFFSET, 8);
+        *list = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct Watched {
+    float pos[3];               // the last place seen
+    unsigned long long tick;    // when
+    unsigned long long badSince;
+    bool good, bad;
+    unsigned seen;
+};
+static std::unordered_map<BYTE*, Watched> g_watched;
+static void KeepHistory(unsigned long long tick, BYTE** list, long long n);
+static unsigned g_watchRound = 0;
+static int g_watchLines = 0;
+static SRWLOCK g_watchLock = SRWLOCK_INIT;
+
+static void LogBad(const char* phase, unsigned long long tick, long long index, const VehicleSnap& s, const Watched& w)
+{
+    char raw[WATCH_RAW * 17 + 1];
+    int used = 0;
+    for (int i = 0; i < WATCH_RAW; i++)
+        used += _snprintf_s(raw + used, sizeof(raw) - used, _TRUNCATE, "%s%016llX", i ? " " : "", s.raw[i]);
+    char last[96] = "never one";
+    if (w.good) _snprintf_s(last, sizeof(last), _TRUNCATE, "(%.9g, %.9g, %.9g) at tick %llu", w.pos[0], w.pos[1], w.pos[2], w.tick);
+    Logf("republicmp  VEHICLE_WATCH: %s tick %llu: vehicle %lld (id %d, %s, kind %d) at (%.9g, %.9g, %.9g), no place; "
+         "last place %s; state %d, path %lld at %d, outside %llX/%d, node row 3 (%.9g, %.9g, %.9g), +DC0: %s",
+         phase, tick, index, s.id, s.type, s.kind, s.pos[0], s.pos[1], s.pos[2], last, s.state, s.path, s.pathAt,
+         s.outside, s.outsideFlag, s.row3[0], s.row3[1], s.row3[2], raw);
+}
+
+void StateHash_WatchVehicles(const char* phase, unsigned long long tick, bool keepHistory)
+{
+    BYTE** list = nullptr;
+    long long n = 0;
+    if (!ListVehicles(&list, &n) || !list) return;
+    AcquireSRWLockExclusive(&g_watchLock);
+    unsigned round = ++g_watchRound;
+    for (long long i = 0; i < n; i++) {
+        VehicleSnap s;
+        if (!list[i] || !SnapVehicle(list[i], &s)) continue;
+        Watched& w = g_watched[list[i]];
+        w.seen = round;
+        if (PositionIsPlace(s.pos)) {
+            if (w.bad && g_watchLines < WATCH_LINES) {
+                g_watchLines++;
+                Logf("republicmp  VEHICLE_WATCH: %s tick %llu: vehicle %lld (id %d, %s) at a place again (%.9g, %.9g, %.9g) after %llu tick(s); state %d, path %lld at %d, outside %llX/%d",
+                     phase, tick, i, s.id, s.type, s.pos[0], s.pos[1], s.pos[2], tick - w.badSince, s.state, s.path, s.pathAt,
+                     s.outside, s.outsideFlag);
+            }
+            memcpy(w.pos, s.pos, sizeof(w.pos));
+            w.tick = tick;
+            w.good = true;
+            w.bad = false;
+        } else if (!w.bad) {
+            w.bad = true;
+            w.badSince = tick;
+            if (g_watchLines < WATCH_LINES) {
+                g_watchLines++;
+                LogBad(phase, tick, i, s, w);
+            }
+        }
+    }
+    for (auto it = g_watched.begin(); it != g_watched.end();)
+        it = it->second.seen == round ? std::next(it) : g_watched.erase(it);
+    if (keepHistory && tick % HISTORY_EVERY == 0) KeepHistory(tick, list, n);
+    ReleaseSRWLockExclusive(&g_watchLock);
+}
+
+// Every vehicle every few ticks: a desync report shows the tick and the field a
+// vehicle parted on (2026-11-08: a train 0.47 m apart, its +1778 too, with every
+// random draw counted alike - a speed apart, from what is not known).
+struct HistoryEntry {
+    int id, kind, state, pathAt;
+    float pos[3], speed, target, ease;
+    unsigned long long flags;    // +13d8..+13df
+    unsigned digest;
+};
+struct HistoryPoint {
+    unsigned long long tick = 0;
+    std::vector<HistoryEntry> entries;
+};
+static HistoryPoint g_history[HISTORY_KEPT];
+
+static void KeepHistory(unsigned long long tick, BYTE** list, long long n)
+{
+    HistoryPoint& p = g_history[(tick / HISTORY_EVERY) % HISTORY_KEPT];
+    p.tick = tick;
+    p.entries.clear();
+    for (long long i = 0; i < n; i++) {
+        VehicleSnap s;
+        if (!list[i] || !SnapVehicle(list[i], &s)) continue;
+        HistoryEntry e = {};
+        e.id = s.id;
+        e.kind = s.kind;
+        e.state = s.state;
+        e.pathAt = s.pathAt;
+        memcpy(e.pos, s.pos, sizeof(e.pos));
+        e.speed = s.speed;
+        e.target = s.target;
+        e.ease = s.ease;
+        e.flags = s.outside;
+        unsigned long long h = 0xcbf29ce484222325ull;
+        Mix(h, &e, offsetof(HistoryEntry, digest));
+        e.digest = (unsigned)(h ^ (h >> 32));
+        p.entries.push_back(e);
+    }
+}
+
+void StateHash_WatchReset()
+{
+    AcquireSRWLockExclusive(&g_watchLock);
+    g_watched.clear();
+    g_watchLines = 0;
+    for (HistoryPoint& p : g_history) {
+        p.tick = 0;
+        p.entries.clear();
+    }
+    ReleaseSRWLockExclusive(&g_watchLock);
+}
+
+static bool IsRail(int kind) { return kind >= 3 && kind <= 5; }
+
+void StateHash_VehicleHistoryLines(unsigned long long tick, std::vector<std::string>& out)
+{
+    AcquireSRWLockShared(&g_watchLock);
+    // The kept points up to the tick, oldest first.
+    std::vector<const HistoryPoint*> points;
+    for (unsigned long long t = tick - tick % HISTORY_EVERY, k = 0; k < HISTORY_DUMPED && t > 0; k++, t -= HISTORY_EVERY) {
+        const HistoryPoint& p = g_history[(t / HISTORY_EVERY) % HISTORY_KEPT];
+        if (p.tick == t) points.insert(points.begin(), &p);
+    }
+    char line[512];
+    if (points.empty()) {
+        out.push_back("vehicle history: none kept");
+        ReleaseSRWLockShared(&g_watchLock);
+        return;
+    }
+    int used = _snprintf_s(line, sizeof(line), _TRUNCATE, "vehicle history, each %d ticks (H id kind digest per tick:", HISTORY_EVERY);
+    for (const HistoryPoint* p : points) used += _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE, " %llu", p->tick);
+    _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE, "%s", "); moving rail vehicles: HV id tick x y z speed target +1778 state path-at +13d8");
+    out.push_back(line);
+    // By id, in the last point's order.
+    const HistoryPoint* last = points.back();
+    for (const HistoryEntry& e : last->entries) {
+        used = _snprintf_s(line, sizeof(line), _TRUNCATE, "H %d %d", e.id, e.kind);
+        bool moving = false;
+        for (const HistoryPoint* p : points) {
+            const HistoryEntry* f = nullptr;
+            for (const HistoryEntry& g : p->entries)
+                if (g.id == e.id) { f = &g; break; }
+            if (f && f->speed != 0.0f) moving = true;
+            used += f ? _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE, " %08X", f->digest)
+                      : _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE, " -");
+        }
+        out.push_back(line);
+        if (!IsRail(e.kind) || !moving) continue;
+        for (const HistoryPoint* p : points)
+            for (const HistoryEntry& g : p->entries)
+                if (g.id == e.id) {
+                    _snprintf_s(line, sizeof(line), _TRUNCATE, "HV %d %llu %.9g %.9g %.9g %.9g %.9g %.9g %d %d %016llX", g.id, p->tick,
+                                g.pos[0], g.pos[1], g.pos[2], g.speed, g.target, g.ease, g.state, g.pathAt, g.flags);
+                    out.push_back(line);
+                    break;
+                }
+    }
+    ReleaseSRWLockShared(&g_watchLock);
 }
 
 // ---------------------------------------------------------------------------

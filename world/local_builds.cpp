@@ -268,6 +268,15 @@ static bool FillUpgrade(__int64 manager, int category, NetUpgradeMsg& m)
         p.flag39c = dirFlag;
         m.pieceCount = 1;
     } else {
+        // The type each segment is given, by the commit's own rule (518f2a..518fbb):
+        // a direction drag (+0x39c 0, or 1 with its per-segment bits) keeps each
+        // segment's type and variant; any other - an upgrade, -1 - gives every
+        // segment the drag's (+0x394, +0x398). Each segment's own type went for
+        // every drag until 2026-11-08: a Shift upgrade re-laid every segment of
+        // the path as a construction site of its old type.
+        bool keepOwn = dirFlag == 0 || dirFlag == 1;
+        int dragType = *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET);
+        int dragVariant = *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET);
         int idx = *(int*)(manager + MGR_UPG_PATH_INDEX_OFFSET);
         char* listBegin = *(char**)(manager + MGR_UPG_PATHS_BEGIN_OFFSET);
         char* listEnd = *(char**)(manager + MGR_UPG_PATHS_END_OFFSET);
@@ -284,8 +293,8 @@ static bool FillUpgrade(__int64 manager, int category, NetUpgradeMsg& m)
             if (!FillUpgradePiece(seg, &m.pieces[n])) continue;
             m.pieces[n].rangeStart = -1;
             m.pieces[n].rangeEnd = m.pieces[n].segPointCount;
-            m.pieces[n].oldType = *(int*)(seg + SEG_TYPE_OFFSET);
-            m.pieces[n].oldVariant = *(int*)(seg + SEG_VARIANT_OFFSET);
+            m.pieces[n].oldType = keepOwn ? *(int*)(seg + SEG_TYPE_OFFSET) : dragType;
+            m.pieces[n].oldVariant = keepOwn ? *(int*)(seg + SEG_VARIANT_OFFSET) : dragVariant;
             segs[n++] = seg;
         }
         // One-way direction per segment: the commit derives it from a path
@@ -600,9 +609,12 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
             if (FillUpgrade(manager, category, m)) {
                 m.mode = BuildMode_Read();
                 // What the tool chose: one piece or a whole path (Ctrl with the cancel tool should be the whole road).
-                Logf("republicmp  LOCKSTEP: upgrade of %d piece(s) (multi %d, type %d, Ctrl %d)", m.pieceCount,
-                     *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET), m.newType,
-                     InputBlock_ButtonDown(BUILDING_NO_LINKS_BINDING) || *(g_exeBase + 0xA54BAD) ? 1 : 0);
+                Logf("republicmp  LOCKSTEP: upgrade of %d piece(s) (multi %d, type %d, Ctrl %d) - gives type %d/%d, direction %d, first piece range (%d,%d)/%d",
+                     m.pieceCount, *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET), m.newType,
+                     InputBlock_ButtonDown(BUILDING_NO_LINKS_BINDING) || *(g_exeBase + 0xA54BAD) ? 1 : 0,
+                     *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET), *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET),
+                     *(int*)(manager + MGR_UPG_DIR_OFFSET), m.pieces[0].rangeStart, m.pieces[0].rangeEnd,
+                     m.pieces[0].segPointCount);
                 Commands_Submit(LS_CMD_UPGRADE, &m, sizeof(m));
             } else {
                 NoteCommitSkip(category, "lockstep: the upgrade piece cannot be read - made nowhere (type, multi, path index)",
@@ -694,6 +706,194 @@ void HookedRoadCommit(__int64 manager,
 bool LocalBuilds_IsDemolishToolActive()
 {
     return IsDemolishToolActive();
+}
+
+// ---------------------------------------------------------------------------
+// The road tools' area upgrade (Shift + drag)
+// ---------------------------------------------------------------------------
+
+// Shift + drag with a road, rail or path tool upgrades every piece inside a
+// rectangle turned with the camera (214530, from the interface part of the Late
+// body, 31495e). On the release it re-types each piece itself (51f9c0, a
+// construction site on each) - no drag commit, so nothing reached the other
+// PCs and the games differed at once (2026-11-08). In a session the local call
+// now only notes the pieces and what each becomes (the type and variant 4fa970
+// gave it) and skips the refreshes that follow; they go as upgrade commands of
+// whole pieces, made on every PC by the commit (5205a0 calls 51f9c0 the same way).
+#define AREA_TOOL_RVA 0x214530
+#define RETYPE_RVA 0x51F9C0
+#define AREA_REFRESH_A_RVA 0x12D990  // (world, min, max)
+#define AREA_REFRESH_B_RVA 0x12F010
+#define RAIL_REFRESH_RVA 0x551530    // (network)
+#define ROAD_REFRESH_RVA 0x5518B0
+#define AREA_MAX_PIECES 512
+static const unsigned char kAreaToolExpect[19] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56,
+                                                   0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+// The calls inside 214530 the session takes: site, target.
+static const unsigned kAreaCalls[5][2] = {
+    { 0x214E08, RETYPE_RVA }, { 0x214E94, AREA_REFRESH_A_RVA }, { 0x214EFE, AREA_REFRESH_B_RVA },
+    { 0x214F0F, RAIL_REFRESH_RVA }, { 0x214F20, ROAD_REFRESH_RVA } };
+
+typedef void (*AreaToolFn)(__int64 world);
+typedef void (*RetypeFn)(__int64 network, __int64 segment, int type, int variant, int direction);
+typedef void (*AreaRefreshFn)(__int64 world, float* a, float* b);
+typedef void (*NetRefreshFn)(__int64 network);
+static AreaToolFn o_areaTool = nullptr;
+
+static bool g_areaNoting = false;   // inside a local 214530 of a session
+static bool g_areaNoted = false;    // ...and it re-typed something here: its refreshes are skipped
+static int g_areaCategory = -1;
+static __int64 g_areaNetwork = 0;
+static int g_areaCount = 0, g_areaSeen = 0;
+static NetPiece g_areaPieces[AREA_MAX_PIECES];
+
+// One piece as the upgrade command names it. Caller wraps in __try.
+static bool NoteAreaPiece(__int64 segment, int type, int variant, int direction, NetPiece* p)
+{
+    memset(p, 0, sizeof(*p));
+    if (!FillUpgradePiece(segment, p)) return false;
+    p->rangeStart = -1;
+    p->rangeEnd = p->segPointCount;
+    p->oldType = type;      // what the commit gives the piece (+0x394)
+    p->oldVariant = variant;
+    p->flag39c = direction; // -1: re-type
+    return true;
+}
+
+static bool TryNoteAreaPiece(__int64 segment, int type, int variant, int direction, NetPiece* p)
+{
+    __try {
+        return NoteAreaPiece(segment, type, variant, direction, p);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void AreaRetype(__int64 network, __int64 segment, int type, int variant, int direction)
+{
+    if (g_areaNoting) {
+        int category = Networks_CategoryForManager(GetPlacementManagerThisPtr(), network);
+        // A network the commands do not carry is re-typed here, as the game does.
+        if (category >= 0 && (g_areaCategory < 0 || g_areaCategory == category)) {
+            g_areaNoted = true;
+            g_areaCategory = category;
+            g_areaNetwork = network;
+            g_areaSeen++;
+            if (g_areaCount < AREA_MAX_PIECES &&
+                TryNoteAreaPiece(segment, type, variant, direction, &g_areaPieces[g_areaCount]))
+                g_areaCount++;
+            return;
+        }
+    }
+    ((RetypeFn)(g_exeBase + RETYPE_RVA))(network, segment, type, variant, direction);
+}
+
+static void AreaRefreshA(__int64 world, float* a, float* b)
+{
+    if (!g_areaNoted) ((AreaRefreshFn)(g_exeBase + AREA_REFRESH_A_RVA))(world, a, b);
+}
+
+static void AreaRefreshB(__int64 world, float* a, float* b)
+{
+    if (!g_areaNoted) ((AreaRefreshFn)(g_exeBase + AREA_REFRESH_B_RVA))(world, a, b);
+}
+
+static void AreaRailRefresh(__int64 network)
+{
+    if (!g_areaNoted) ((NetRefreshFn)(g_exeBase + RAIL_REFRESH_RVA))(network);
+}
+
+static void AreaRoadRefresh(__int64 network)
+{
+    if (!g_areaNoted) ((NetRefreshFn)(g_exeBase + ROAD_REFRESH_RVA))(network);
+}
+
+static int ReadFlag5c4(__int64 network)
+{
+    __try {
+        return *(int*)(network + MGR_FLAG_5C4_OFFSET);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static void SubmitAreaUpgrade()
+{
+    if (g_areaCount < g_areaSeen)
+        Logf("republicmp  LOCKSTEP: area upgrade on %s - %d of %d piece(s) could not be read, made nowhere",
+             Networks_GetCategoryInfo(g_areaCategory)->name, g_areaSeen - g_areaCount, g_areaSeen);
+    BuildMode mode = BuildMode_Read();
+    int flag5c4 = ReadFlag5c4(g_areaNetwork);
+    for (int at = 0; at < g_areaCount; at += NET_MAX_UPGRADE_PIECES) {
+        NetUpgradeMsg m = {};
+        m.mode = mode;
+        m.category = g_areaCategory;
+        m.pieceCount = g_areaCount - at < NET_MAX_UPGRADE_PIECES ? g_areaCount - at : NET_MAX_UPGRADE_PIECES;
+        memcpy(m.pieces, g_areaPieces + at, sizeof(m.pieces[0]) * m.pieceCount);
+        m.newType = m.pieces[0].oldType;
+        m.newVariant = m.pieces[0].oldVariant;
+        m.flag5c4 = flag5c4;
+        Logf("republicmp  LOCKSTEP: area upgrade on %s - pieces %d-%d of %d, first gives type %d/%d", Networks_GetCategoryInfo(m.category)->name,
+             at + 1, at + m.pieceCount, g_areaCount, m.newType, m.newVariant);
+        Commands_Submit(LS_CMD_UPGRADE, &m, sizeof(m));
+    }
+}
+
+static void HookedAreaTool(__int64 world)
+{
+    if (!Commands_TakeLocal() || Networks_IsApplyingCommand() || g_areaNoting) {
+        o_areaTool(world);
+        return;
+    }
+    g_areaNoting = true;
+    g_areaNoted = false;
+    g_areaCategory = -1;
+    g_areaNetwork = 0;
+    g_areaCount = g_areaSeen = 0;
+    o_areaTool(world);
+    g_areaNoting = false;
+    bool noted = g_areaNoted;
+    g_areaNoted = false;
+    if (noted) SubmitAreaUpgrade();
+}
+
+bool LocalBuilds_InstallAreaUpgrade()
+{
+    for (const auto& c : kAreaCalls) {
+        BYTE* at = g_exeBase + c[0];
+        int rel = 0;
+        memcpy(&rel, at + 1, 4);
+        if (at[0] != 0xE8 || c[0] + 5 + rel != c[1]) {
+            Logf("republicmp  area upgrade: unexpected call at 0x%X - not taken (Shift upgrades will differ)", c[0]);
+            return false;
+        }
+    }
+    void* fns[5] = { (void*)&AreaRetype, (void*)&AreaRefreshA, (void*)&AreaRefreshB, (void*)&AreaRailRefresh,
+                     (void*)&AreaRoadRefresh };
+    BYTE* thunks = AllocNear(g_exeBase + AREA_TOOL_RVA, 16 * 5);
+    DWORD old;
+    if (!thunks || !VirtualProtect(thunks, 16 * 5, PAGE_EXECUTE_READWRITE, &old)) return false;
+    for (int i = 0; i < 5; i++) {
+        BYTE* t = thunks + i * 16;
+        t[0] = 0xFF; // jmp [rip+0]
+        t[1] = 0x25;
+        memset(t + 2, 0, 4);
+        memcpy(t + 6, &fns[i], 8);
+    }
+    VirtualProtect(thunks, 16 * 5, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), thunks, 16 * 5);
+    if (!InstallInlineHook(g_exeBase + AREA_TOOL_RVA, (void*)&HookedAreaTool, (void**)&o_areaTool, kAreaToolExpect,
+                           sizeof(kAreaToolExpect), "republicmp area upgrade"))
+        return false;
+    for (int i = 0; i < 5; i++) {
+        BYTE* at = g_exeBase + kAreaCalls[i][0];
+        int rel = (int)(thunks + i * 16 - (at + 5));
+        if (!VirtualProtect(at + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+        memcpy(at + 1, &rel, 4);
+        VirtualProtect(at + 1, 4, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, 5);
+    }
+    return true;
 }
 
 // Logs why a tool commit was not taken (from the game thread).

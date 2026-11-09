@@ -245,6 +245,9 @@ static void DumpRecords(unsigned long long tick, const char* what)
         for (const VehicleRecord& v : r.vehicles)
             out.Add("V %d %.9g %.9g %.9g %016llX %s %.9g %d", v.index, v.pos[0], v.pos[1], v.pos[2], v.cargo, v.type, v.wander,
                     v.stops);
+        std::vector<std::string> history;
+        StateHash_VehicleHistoryLines(tick, history);
+        for (const std::string& line : history) out.Add("%s", line.c_str());
     }
     if (strstr(subsystems, "citizens")) {
         out.Add("tick %llu, %d citizens (n home age x y z)", tick, (int)r.citizens.size());

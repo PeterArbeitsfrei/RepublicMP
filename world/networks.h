@@ -153,9 +153,9 @@ struct NetPiece {
     int segPointCount;  // interior point count (identity check)
     int rangeStart;     // -1 = from the start node
     int rangeEnd;       // == segPointCount = to the end node
-    int oldType;        // manager+0x394
-    int oldVariant;     // manager+0x398
-    int flag39c;        // manager+0x39c, one-way direction (0 = none)
+    int oldType;        // manager+0x394: the type the commit GIVES the range (-1: removes it; 5205a0)
+    int oldVariant;     // manager+0x398: its variant
+    int flag39c;        // manager+0x39c: -1 re-types; 0..2 sets the one-way direction only (51f9c0)
 };
 struct NetUpgradeMsg {
     BuildMode mode;   // as NetSegmentMsg::mode
