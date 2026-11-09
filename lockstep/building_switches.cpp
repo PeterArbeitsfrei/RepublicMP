@@ -181,7 +181,7 @@ static bool TakeSnapshot()
 static bool PointerLike(U64 v)
 {
     unsigned high = (unsigned)(v >> 32);
-    return high >= 0x100 && high <= 0x7FFF;
+    return (high >= 0x100 && high <= 0x7FFF) || Host_LowHeapPointer(v); // under Wine heaps can lie below 4 GB
 }
 
 static bool InRanges(const WorldRange* list, size_t n, unsigned offset)

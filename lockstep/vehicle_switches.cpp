@@ -136,7 +136,7 @@ static bool GuardedRef(U64 vehicle, RouteRef& r)
 static bool PointerLike(U64 v)
 {
     unsigned high = (unsigned)(v >> 32);
-    return high >= 0x100 && high <= 0x7FFF;
+    return (high >= 0x100 && high <= 0x7FFF) || Host_LowHeapPointer(v); // under Wine heaps can lie below 4 GB
 }
 
 static bool TextWord(int kind, unsigned offset)

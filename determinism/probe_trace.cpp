@@ -394,7 +394,7 @@ static unsigned long long Key(int ki, const Blob& b, size_t i)
 static bool PointerLike(unsigned long long q)
 {
     unsigned hi = (unsigned)(q >> 32);
-    return hi >= 0x1 && hi <= 0x7fff && (unsigned)q != 0;
+    return (hi >= 0x1 && hi <= 0x7fff && (unsigned)q != 0) || Host_LowHeapPointer(q);
 }
 
 // The dword at `o` is a half of a pointer in either blob.

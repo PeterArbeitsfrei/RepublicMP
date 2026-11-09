@@ -367,6 +367,24 @@ bool ReadablePtr(const void* p, size_t n)
     return true;
 }
 
+bool Host_UnderWine()
+{
+    static int s_wine = -1;
+    if (s_wine < 0) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        s_wine = ntdll && GetProcAddress(ntdll, "wine_get_version") ? 1 : 0;
+    }
+    return s_wine == 1;
+}
+
+bool Host_LowHeapPointer(unsigned long long v)
+{
+    if (v >> 32 || v < 0x100000 || (v & 15) || !Host_UnderWine()) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void*)v, &mbi, sizeof(mbi))) return false;
+    return mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+
 bool SafeReadStr(const void* p, char* out, size_t n)
 {
     out[0] = 0;

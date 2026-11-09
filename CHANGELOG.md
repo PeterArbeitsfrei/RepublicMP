@@ -13,6 +13,16 @@
 - Letters the font lacks (Cyrillic and the rest of a chat line) come from a
   system font (Segoe UI, else Tahoma, else Arial) instead of question marks.
 
+**Linux (Proton)**
+
+- **Fix: heap addresses below 4 GB** (#64, found by empirephoenix) - the mod told
+  a heap address from a number by its upper half, as Windows puts the heap above
+  4 GB; under Wine it can lie below. A construction site's materials read as none
+  in the desync reports, and a click in a building's or vehicle's window that
+  changed a pointer could have gone to the other PCs as a setting. Under Wine a
+  value below 4 GB now counts as an address when it points into the process's
+  heap; Windows is unchanged.
+
 ## 0.8.1
 
 Fixes for the desyncs testers met most: waste trucks, upgrading roads with Shift,

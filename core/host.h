@@ -74,6 +74,15 @@ BYTE* AllocNear(BYTE* anchor, SIZE_T size);
 // True when the whole range is committed and readable.
 bool ReadablePtr(const void* p, size_t n);
 
+// Running under Wine (Proton): ntdll exports wine_get_version.
+bool Host_UnderWine();
+// A value under 4 GB that is a heap address of this process. On Windows a
+// user-mode heap address lies above 4 GB and the mod's checks only look there;
+// under Wine heaps can lie below (#64: the site's materials read as none, and a
+// window click could carry a pointer as a setting). Under Wine only: at least
+// 1 MB, 16-aligned, into committed private memory. Always false on Windows.
+bool Host_LowHeapPointer(unsigned long long v);
+
 // Reads a NUL-terminated plain-ASCII name out of a pointer that came from a game
 // structure. Refuses anything with a byte outside 32..126, which is what tells a
 // real name from a stale pointer.
