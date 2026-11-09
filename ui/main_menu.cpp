@@ -120,7 +120,7 @@ static void PingKey()
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Ping key:");
     ImGui::SameLine();
-    if (ImGui::Button(label, ImVec2(140, 0)) && !s_waiting) {
+    if (ImGui::Button(label, ImVec2(140 * ImGuiHook_UiScale(), 0)) && !s_waiting) {
         s_waiting = true;
         for (int vk = 0; vk < 256; vk++) s_down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
         return;
@@ -200,7 +200,7 @@ static void LockstepPanel(bool host)
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("After a desync:");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(130);
+    ImGui::SetNextItemWidth(130 * ImGuiHook_UiScale());
     if (ImGui::Combo("##desyncResync", &current, kLabels, IM_ARRAYSIZE(kLabels))) SaveSync_SetDesyncResyncSeconds(kSeconds[current]);
     Wrapped(kGrey, "Re-sync sends your world to every player again; all games then go on from it.");
 }
@@ -289,7 +289,7 @@ static void SessionButtons(std::string& hostIp)
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Session:");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(110);
+        ImGui::SetNextItemWidth(110 * ImGuiHook_UiScale());
         if (ImGui::Combo("##maxPlayers", &players, kPlayers, IM_ARRAYSIZE(kPlayers)))
             Profile_SetMaxPlayers(players + PROFILE_MIN_PLAYERS);
         if (ImGui::IsItemHovered())
@@ -440,7 +440,7 @@ void MainMenu::Draw()
         hostIpInitialized = true;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(440, 480), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(440 * ImGuiHook_UiScale(), 480 * ImGuiHook_UiScale()), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("RepublicMP"))
     {
         if (SaveSync_GetState() != SESSION_IDLE) s_page = PAGE_COOP;

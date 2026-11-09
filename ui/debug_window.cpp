@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include <misc/cpp/imgui_stdlib.h> // ImGui::InputText(const char*, std::string*)
 #include "../game/present_hook.h"
+#include "../game/imgui_hook.h"
 #include "../world/terrain_hook.h"
 #include "../session/save_sync.h"
 #include "../determinism/determinism.h"
@@ -31,7 +32,7 @@ void DebugWindow::Draw()
 
     static bool s_autoScrollDebugLog = true;
 
-    ImGui::SetNextWindowSize(ImVec2(460, 520), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(460 * ImGuiHook_UiScale(), 520 * ImGuiHook_UiScale()), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Debug", &isOpen))
     {
         ImGui::Text("Present calls: %lld", g_presentCallCount);
@@ -71,7 +72,7 @@ void DebugWindow::Draw()
         static const int kProbeSteps[] = { 600, 1800, 3600, 10800 };
         static const char* const kProbeLabels[] = { "600 ticks", "1800 ticks", "3600 ticks", "10800 ticks" };
         ImGui::BeginDisabled(Probe_IsRunning() || SaveSync_IsBusy());
-        ImGui::SetNextItemWidth(170);
+        ImGui::SetNextItemWidth(170 * ImGuiHook_UiScale());
         ImGui::Combo("##probeLength", &s_probeLength, kProbeLabels, IM_ARRAYSIZE(kProbeLabels));
         ImGui::SameLine();
         if (ImGui::Button("Run probe"))
@@ -98,7 +99,7 @@ void DebugWindow::Draw()
         int delay = 0;
         for (int i = 0; i < IM_ARRAYSIZE(kDelays); i++)
             if (kDelays[i] == LockstepNet_GetAddedDelay()) delay = i;
-        ImGui::SetNextItemWidth(130);
+        ImGui::SetNextItemWidth(130 * ImGuiHook_UiScale());
         if (ImGui::Combo("Added latency", &delay, kDelayLabels, IM_ARRAYSIZE(kDelayLabels)))
             LockstepNet_SetAddedDelay(kDelays[delay]);
         ImGui::TextWrapped("Off by default, for LAN tests: what this PC receives in a session is held this long. "
@@ -121,7 +122,7 @@ void DebugWindow::Draw()
         // --- Terrain call log (world/terrain_hook) ---
         static const char* const kTerrainLog[] = { "Off", "Per frame", "Per call" };
         int terrainLog = TerrainHook_GetLogMode();
-        ImGui::SetNextItemWidth(130);
+        ImGui::SetNextItemWidth(130 * ImGuiHook_UiScale());
         if (ImGui::Combo("Terrain call log", &terrainLog, kTerrainLog, IM_ARRAYSIZE(kTerrainLog))) TerrainHook_SetLogMode(terrainLog);
 
         ImGui::Spacing();

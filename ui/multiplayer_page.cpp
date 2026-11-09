@@ -7,6 +7,7 @@
 #include "game_assets.h"
 #include "ui_text.h"
 #include "../game/main_menu_hook.h"
+#include "../game/imgui_hook.h"
 #include "../game/world.h"
 #include "../game/window_focus.h"
 #include "../game/system_menu.h"
@@ -547,17 +548,29 @@ static void SettingsTab(float left, float right, float s)
     bool cursors = Presence_GetShowCursors();
     if (Choice("##sShow", "SHOW", c1, ry + 30 * s, s, cursors)) Presence_SetShowCursors(true);
     if (Choice("##sHide", "HIDE", c2, ry + 30 * s, s, !cursors)) Presence_SetShowCursors(false);
-    ry += 80 * s;
+    ry += 72 * s;
+    // The cursors, pings, chat letters and the overlay's windows, over the
+    // screen's own scale (game/imgui_hook).
+    Label(GAME_FONT_ARIAL, 24 * s, ImVec2(right, ry), kInk, "Overlay size:");
+    static const int sizes[] = { 75, 100, 125, 150, 200 };
+    static const char* const sizeLabels[] = { "75%", "100%", "125%", "150%", "200%" };
+    for (int i = 0; i < IM_ARRAYSIZE(sizes); ++i) {
+        ImGui::PushID(i);
+        if (Choice("##overlaySize", sizeLabels[i], right + (47 + 94 * i) * s, ry + 30 * s, s * 0.8f,
+                   ImGuiHook_GetSizePercent() == sizes[i])) ImGuiHook_SetSizePercent(sizes[i]);
+        ImGui::PopID();
+    }
+    ry += 72 * s;
     Label(GAME_FONT_ARIAL, 24 * s, ImVec2(right, ry), kInk, "Border stars:");
     bool signs = Republics_GetShowSigns();
     if (Choice("##sSigns", "SHOW", c1, ry + 30 * s, s, signs)) Republics_SetShowSigns(true);
     if (Choice("##sNoSigns", "HIDE", c2, ry + 30 * s, s, !signs)) Republics_SetShowSigns(false);
-    ry += 80 * s;
+    ry += 72 * s;
     Label(GAME_FONT_ARIAL, 24 * s, ImVec2(right, ry), kInk, "Others' sounds:");
     bool muted = RemoteSounds_GetMuted();
     if (Choice("##sSoundsOn", "ON", c1, ry + 30 * s, s, !muted)) RemoteSounds_SetMuted(false);
     if (Choice("##sSoundsOff", "OFF", c2, ry + 30 * s, s, muted)) RemoteSounds_SetMuted(true);
-    SessionKeys(right, ry + 100 * s, s);
+    SessionKeys(right, ry + 90 * s, s);
 }
 
 // SESSION: what the session is doing and who is in it on the left; who sees

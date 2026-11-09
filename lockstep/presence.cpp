@@ -7,6 +7,7 @@
 #include "../game/world.h"
 #include "../game/camera.h"
 #include "../ui/sync_block.h"
+#include "../game/imgui_hook.h"
 #include "imgui.h"
 #include <math.h>
 #include <string.h>
@@ -17,7 +18,7 @@
 #define PING_MS 4000             // a ping shows this long
 #define PING_COOLDOWN_MS 500
 #define MAX_PINGS 8
-#define EDGE_MARGIN 28.0f
+#define EDGE_MARGIN 28.0f // times the overlay's scale, as every size drawn here
 #define DEFAULT_PING_KEY VK_OEM_3 // ~
 
 struct Cursor {
@@ -225,7 +226,8 @@ static ImVec2 ToEdge(ImVec2 p, const ImVec2& size, bool behind, ImVec2* dir)
     if (fabsf(d.x) < 1 && fabsf(d.y) < 1) d = ImVec2(0, 1);
     float len = sqrtf(d.x * d.x + d.y * d.y);
     *dir = ImVec2(d.x / len, d.y / len);
-    float hx = centre.x - EDGE_MARGIN, hy = centre.y - EDGE_MARGIN;
+    float margin = EDGE_MARGIN * ImGuiHook_UiScale();
+    float hx = centre.x - margin, hy = centre.y - margin;
     float t = fminf(fabsf(d.x) > 1e-3f ? hx / fabsf(d.x) : 1e9f, fabsf(d.y) > 1e-3f ? hy / fabsf(d.y) : 1e9f);
     if (!behind && t > 1) t = 1;
     return ImVec2(centre.x + d.x * t, centre.y + d.y * t);
@@ -239,18 +241,20 @@ static ImU32 WithAlpha(ImU32 col, float a)
 
 static void Label(ImDrawList* dl, ImVec2 at, const char* text, ImU32 col, float alpha)
 {
+    float k = ImGuiHook_UiScale();
     ImVec2 ts = ImGui::CalcTextSize(text);
-    dl->AddRectFilled(ImVec2(at.x - 3, at.y - 1), ImVec2(at.x + ts.x + 3, at.y + ts.y + 1),
-                      IM_COL32(0, 0, 0, (int)(150 * alpha)), 3.0f);
+    dl->AddRectFilled(ImVec2(at.x - 3 * k, at.y - 1 * k), ImVec2(at.x + ts.x + 3 * k, at.y + ts.y + 1 * k),
+                      IM_COL32(0, 0, 0, (int)(150 * alpha)), 3.0f * k);
     dl->AddText(at, WithAlpha(col, alpha), text);
 }
 
 static void DrawCursor(ImDrawList* dl, ImVec2 p, ImU32 col, const char* nick)
 {
-    ImVec2 a(p.x, p.y), b(p.x, p.y + 17), c(p.x + 12, p.y + 12);
+    float k = ImGuiHook_UiScale();
+    ImVec2 a(p.x, p.y), b(p.x, p.y + 17 * k), c(p.x + 12 * k, p.y + 12 * k);
     dl->AddTriangleFilled(a, b, c, col);
-    dl->AddTriangle(a, b, c, IM_COL32(0, 0, 0, 220), 1.5f);
-    Label(dl, ImVec2(p.x + 14, p.y + 12), nick, col, 1.0f);
+    dl->AddTriangle(a, b, c, IM_COL32(0, 0, 0, 220), 1.5f * k);
+    Label(dl, ImVec2(p.x + 14 * k, p.y + 12 * k), nick, col, 1.0f);
 }
 
 static void DrawPing(ImDrawList* dl, const Ping& ping, const ImVec2& size, ULONGLONG now)
@@ -261,29 +265,30 @@ static void DrawPing(ImDrawList* dl, const Ping& ping, const ImVec2& size, ULONG
     float age = (float)(now - ping.atMs);
     float fade = age < PING_MS - 1000 ? 1.0f : (PING_MS - age) / 1000.0f;
     ImU32 col = ping.player < 0 ? kOwnColor : kColors[ping.player];
+    float s = ImGuiHook_UiScale();
     if (side > 0 && OnScreen(p, size)) {
         for (int k = 0; k < 2; k++) {
             float phase = fmodf(age / 900.0f + k * 0.5f, 1.0f);
-            dl->AddCircle(p, 8 + phase * 36, WithAlpha(col, (1 - phase) * fade), 32, 3.0f);
+            dl->AddCircle(p, (8 + phase * 36) * s, WithAlpha(col, (1 - phase) * fade), 32, 3.0f * s);
         }
-        dl->AddCircleFilled(p, 6, WithAlpha(col, fade));
-        dl->AddCircle(p, 6, IM_COL32(0, 0, 0, (int)(220 * fade)), 16, 1.5f);
-        dl->AddLine(ImVec2(p.x, p.y - 6), ImVec2(p.x, p.y - 34), WithAlpha(col, fade), 2.0f);
+        dl->AddCircleFilled(p, 6 * s, WithAlpha(col, fade));
+        dl->AddCircle(p, 6 * s, IM_COL32(0, 0, 0, (int)(220 * fade)), 16, 1.5f * s);
+        dl->AddLine(ImVec2(p.x, p.y - 6 * s), ImVec2(p.x, p.y - 34 * s), WithAlpha(col, fade), 2.0f * s);
         ImVec2 ts = ImGui::CalcTextSize(ping.nick);
-        Label(dl, ImVec2(p.x - ts.x * 0.5f, p.y - 34 - ts.y - 2), ping.nick, col, fade);
+        Label(dl, ImVec2(p.x - ts.x * 0.5f, p.y - 34 * s - ts.y - 2 * s), ping.nick, col, fade);
         return;
     }
     // Off the screen: an arrow at the edge, toward it.
     ImVec2 dir;
     ImVec2 e = ToEdge(p, size, side < 0, &dir);
     ImVec2 n(-dir.y, dir.x);
-    ImVec2 tip(e.x + dir.x * 14, e.y + dir.y * 14);
-    ImVec2 l(e.x + n.x * 10, e.y + n.y * 10), r(e.x - n.x * 10, e.y - n.y * 10);
+    ImVec2 tip(e.x + dir.x * 14 * s, e.y + dir.y * 14 * s);
+    ImVec2 l(e.x + n.x * 10 * s, e.y + n.y * 10 * s), r(e.x - n.x * 10 * s, e.y - n.y * 10 * s);
     float pulse = 0.6f + 0.4f * sinf(age / 120.0f);
     dl->AddTriangleFilled(tip, l, r, WithAlpha(col, fade * pulse));
-    dl->AddTriangle(tip, l, r, IM_COL32(0, 0, 0, (int)(220 * fade)), 1.5f);
+    dl->AddTriangle(tip, l, r, IM_COL32(0, 0, 0, (int)(220 * fade)), 1.5f * s);
     ImVec2 ts = ImGui::CalcTextSize(ping.nick);
-    Label(dl, ImVec2(e.x - dir.x * 14 - ts.x * 0.5f, e.y - dir.y * 14 - ts.y * 0.5f), ping.nick, col, fade);
+    Label(dl, ImVec2(e.x - dir.x * 14 * s - ts.x * 0.5f, e.y - dir.y * 14 * s - ts.y * 0.5f), ping.nick, col, fade);
 }
 
 static void Draw(ULONGLONG now)

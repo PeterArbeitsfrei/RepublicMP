@@ -12,6 +12,7 @@
 #include "../modes/mode.h"
 #include "../core/guard.h"
 #include "../ui/workshop_panel.h"
+#include "../core/profile.h"
 
 #include "imgui.h"
 #include "imgui_internal.h" // ErrorRecoveryStoreState / TryToRecoverState
@@ -19,6 +20,7 @@
 #include "imgui_impl_dx11.h"
 
 #include <d3d11.h>
+#include <math.h>
 
 // Declared in imgui_impl_win32.h only under IMGUI_IMPL_API; re-declared here.
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
@@ -33,6 +35,73 @@ static bool g_initialized = false;
 static bool g_insertWasDown = false;
 
 bool g_imguiVisible = false; // a debug tool now: INSERT shows it; the MULTIPLAYER page is the players' UI
+
+// ---------------------------------------------------------------------------
+// Scale
+// ---------------------------------------------------------------------------
+
+// Everything was drawn in fixed pixels with the 13 px bitmap font: on a 4K
+// screen the overlay and the other players' cursors were half as big as on a
+// 1080p one (2026-11-09). The game's menu scale (exe+995214, the screen's
+// height over 1440 at its 100%) brought to 1 at 1080 lines sets the overlay's,
+// times the player's own size; ImGui 1.92 draws its fonts at any size.
+#define BASE_FONT_PX 13.0f
+#define OVERLAY_SIZE_MIN 75
+#define OVERLAY_SIZE_MAX 200
+static ImGuiStyle g_baseStyle;
+static float g_scale = 1.0f, g_appliedScale = 0.0f;
+static int g_sizePercent = 100;
+
+float ImGuiHook_UiScale() { return g_scale; }
+int ImGuiHook_GetSizePercent() { return g_sizePercent; }
+
+void ImGuiHook_SetSizePercent(int percent)
+{
+    g_sizePercent = percent < OVERLAY_SIZE_MIN ? OVERLAY_SIZE_MIN : percent > OVERLAY_SIZE_MAX ? OVERLAY_SIZE_MAX : percent;
+    Profile_SetInt("overlay", "ui_scale", g_sizePercent);
+}
+
+static void ApplyScale()
+{
+    float s = MainMenuHook_UiScale() * (1440.0f / 1080.0f);
+    s = s < 0.75f ? 0.75f : s > 4.0f ? 4.0f : s;
+    s *= g_sizePercent / 100.0f;
+    g_scale = s;
+    if (fabsf(s - g_appliedScale) < 0.005f) return;
+    ImGuiStyle& style = ImGui::GetStyle();
+    style = g_baseStyle;
+    style.ScaleAllSizes(s);
+    style.FontSizeBase = BASE_FONT_PX * s; // the default size; a size pushed by hand stays as given
+    style.MouseCursorScale = s;
+    g_appliedScale = s;
+    Logf("republicmp  IMGUI: overlay scale %.2f (%d%% of the screen's)", s, g_sizePercent);
+}
+
+// The Proggy shapes as before, scalable now (ImGui's vector copy), and a
+// system font merged in for what it lacks (Cyrillic and the rest of a chat):
+// Segoe UI, else Tahoma (Wine has one), else Arial.
+static void LoadFonts(ImGuiIO& io)
+{
+    io.Fonts->AddFontDefaultVector();
+    wchar_t dir[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) return;
+    static const wchar_t* const kFonts[] = { L"segoeui.ttf", L"tahoma.ttf", L"arial.ttf" };
+    for (const wchar_t* name : kFonts) {
+        wchar_t path[MAX_PATH];
+        swprintf_s(path, L"%ls\\Fonts\\%ls", dir, name);
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) continue;
+        char utf8[MAX_PATH * 3];
+        if (!WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr)) continue;
+        ImFontConfig merge;
+        merge.MergeMode = true;
+        if (io.Fonts->AddFontFromFileTTF(utf8, BASE_FONT_PX, &merge)) {
+            Logf("republicmp  IMGUI: font Proggy (vector) with %s for the other letters", utf8);
+            return;
+        }
+    }
+    Logf("republicmp  IMGUI: font Proggy (vector) only - no system font for other letters");
+}
 
 // ImGui keeps the windows' places in imgui.ini in the current folder unless told
 // otherwise, which is the game's. An older one moves over once so the windows
@@ -162,6 +231,9 @@ void ImGuiHook_EnsureInit(IDXGISwapChain* swapChain)
     PlaceImGuiIni(io);
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
+    g_baseStyle = ImGui::GetStyle();
+    LoadFonts(io);
+    ImGuiHook_SetSizePercent(Profile_GetInt("overlay", "ui_scale", 100));
 
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dContext);
@@ -221,6 +293,7 @@ void ImGuiHook_NewFrameAndRender()
     if (!g_imguiVisible && !syncBlocking && !presence && !modeOverlay && !modal && !menuButton)
         return;
 
+    ApplyScale();
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();

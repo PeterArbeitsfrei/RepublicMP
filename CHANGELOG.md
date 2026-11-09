@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.2
+
+**The overlay scales with the screen**
+
+- **New: the same size on every screen** - the other players' cursors, the map
+  pings, the chat's letters and the RepublicMP windows were drawn in fixed pixels
+  with a 13 px bitmap font: on a 4K screen they were half the size they are on a
+  1080p one. They now follow the game's own menu scale, the same at 1080p, 1440p
+  and 4K, and the font is a scalable copy of the same one, sharp at any size.
+- **New: Overlay size in SETTINGS** - 75% to 200% over that, kept in the profile.
+- Letters the font lacks (Cyrillic and the rest of a chat line) come from a
+  system font (Segoe UI, else Tahoma, else Arial) instead of question marks.
+
 ## 0.8.1
 
 Fixes for the desyncs testers met most: waste trucks, upgrading roads with Shift,

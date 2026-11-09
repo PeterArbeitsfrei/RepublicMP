@@ -21,5 +21,14 @@ void ImGuiHook_NewFrameAndRender();
 // the mod's pages).
 ID3D11Device* ImGuiHook_Device();
 
+// The overlay's scale: 1 at 1080 lines (the game's own menu scale brought
+// there), times the player's own size. The ImGui style, the default font size
+// and the players' cursors and pings follow it; a size drawn in pixels by hand
+// is multiplied by it.
+float ImGuiHook_UiScale();
+// The player's own size in percent (75..200, the profile's overlay/ui_scale).
+int ImGuiHook_GetSizePercent();
+void ImGuiHook_SetSizePercent(int percent);
+
 // True while the overlay is visible and capturing input.
 extern bool g_imguiVisible;
