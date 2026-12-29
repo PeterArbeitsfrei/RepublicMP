@@ -168,27 +168,44 @@ static bool PositionIsPlace(const float* p)
 // their places in the list are reversed. Compare the place and category the
 // commands use (game/world.h), and what the site itself is to do. The build
 // menu and, in Republics, the balance on screen belong to this PC.
-static void MixConstruction(unsigned long long& h, const BYTE* b, float progress)
+static bool HasStages(const BYTE* b, float progress)
 {
-    // Only unfinished buildings with construction stages. A network site
-    // can hold a float where a building has its type pointer (site_watch).
-    if (!(progress >= 0.0f && progress < 1.0f)) return;
+    if (!(progress >= 0.0f && progress < 1.0f)) return false;
     const uintptr_t* stages = (const uintptr_t*)(b + BLD_STAGES_OFFSET);
-    if (!stages[0] || stages[1] <= stages[0] || (stages[1] - stages[0]) % BLD_STAGE_SIZE) return;
+    return stages[0] && stages[1] > stages[0] && (stages[1] - stages[0]) % BLD_STAGE_SIZE == 0;
+}
+
+// Use the same eligibility, rounding and boolean normalization for the hash,
+// the live desync log and the two-run probe. Caller supplies a zeroed record.
+static void ReadConstruction(const BYTE* b, int& category, ConstructionRecord& site)
+{
+    // A network site can hold a float where a building has its type pointer (site_watch).
     uintptr_t type = *(const uintptr_t*)(b + GAME_BUILDING_TYPE_OFFSET);
     if (!(type >> 32) && !Host_LowHeapPointer(type)) return;
     if (type > UINTPTR_MAX - GAME_TYPE_CATEGORY_OFFSET) return;
-    int category;
+    int value;
     if (!ReadProcessMemory(GetCurrentProcess(), (const void*)(type + GAME_TYPE_CATEGORY_OFFSET),
-                           &category, sizeof(category), nullptr) || category < 0) return;
-
+                           &value, sizeof(value), nullptr) || value < 0) return;
+    category = value;
     const float* pos = (const float*)(b + GAME_BUILDING_POS_OFFSET);
     if (!PositionIsPlace(pos)) return;
+    for (int i = 0; i < 3; i++) site.dm[i] = (int)roundf(pos[i] * 10.0f);
+    site.rubles = b[BLD_PAY_RUB_OFFSET] != 0;
+    site.dollars = b[BLD_PAY_USD_OFFSET] != 0;
+    site.stopped = b[BLD_STOPPED_OFFSET] != 0;
+    site.valid = true;
+}
+
+static void MixConstruction(unsigned long long& h, const BYTE* b, float progress)
+{
+    if (!HasStages(b, progress)) return;
+    int category = -1;
+    ConstructionRecord site = {};
+    ReadConstruction(b, category, site);
+    if (!site.valid) return;
     MixInt(h, category);
-    // Decimetres: keep small differences in the placement floats out of the check.
-    for (int i = 0; i < 3; i++) MixInt(h, (int)roundf(pos[i] * 10.0f));
-    MixInt(h, (b[BLD_PAY_RUB_OFFSET] ? 1 : 0) | (b[BLD_PAY_USD_OFFSET] ? 2 : 0) |
-              (b[BLD_STOPPED_OFFSET] ? 4 : 0));
+    for (int value : site.dm) MixInt(h, value);
+    MixInt(h, (site.rubles ? 1 : 0) | (site.dollars ? 2 : 0) | (site.stopped ? 4 : 0));
 }
 
 bool StateHash_Compute(StateSummary* out)
@@ -542,10 +559,15 @@ static bool FillBuildings(BuildingRecord* out, long long n)
             BYTE* b = bl[i];
             if (!b) { r.index = -1; r.category = -2; continue; }
             r.index = *(int*)(b + BLD_INDEX_OFFSET);
-            BYTE* type = *(BYTE**)(b + BLD_TYPE_OFFSET);
-            r.category = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
             memcpy(r.pos, b + BLD_POS_OFFSET, 12);
             r.progress = *(float*)(b + GAME_BUILDING_PROGRESS_OFFSET);
+            r.category = -1;
+            if (HasStages(b, r.progress)) {
+                ReadConstruction(b, r.category, r.site);
+            } else {
+                BYTE* type = *(BYTE**)(b + BLD_TYPE_OFFSET);
+                if (type) r.category = *(int*)(type + TYPE_CATEGORY_OFFSET);
+            }
             r.produced = *(float*)(b + BLD_PRODUCED_OFFSET);
             r.workers = (int)Count(b + BLD_WORKERS_OFFSET, 8);
             unsigned long long h = 0xcbf29ce484222325ull;

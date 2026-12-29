@@ -61,6 +61,50 @@ static unsigned long long Buildings()
     return s.hashBuildings;
 }
 
+// Compare the evidence kept for both diagnostics when only one site changes.
+static BuildingRecord Detail()
+{
+    std::vector<BuildingRecord> records;
+    Check(StateHash_BuildingRecords(records) && records.size() == 2, "two readable building records");
+    return records.empty() ? BuildingRecord{} : records[0];
+}
+
+static void CheckDetails(Site& site)
+{
+    const auto initial = Detail();
+    Check(initial.site.valid && !initial.site.rubles && !initial.site.dollars && !initial.site.stopped, "unpaid active site");
+    Check(initial.site.dm[0] == 200 && initial.site.dm[1] == 0 && initial.site.dm[2] == -800, "site in decimetres");
+    Put(site.b + GAME_BUILDING_POS_OFFSET, 40.0f);
+    Check(initial.site != Detail().site, "different construction coordinates with equal +3a0 values");
+    Put(site.b + GAME_BUILDING_POS_OFFSET, 20.001f);
+    Check(initial.site == Detail().site, "ignore position noise within one decimetre");
+    Put(site.b + GAME_BUILDING_POS_OFFSET, 20.0f);
+    site.b[0x608] = 1;
+    const auto rubles = Detail();
+    Check(rubles.site.rubles && !rubles.site.dollars && initial.site != rubles.site, "record ruble payment");
+    site.b[0x608] = 9;
+    Check(rubles.site == Detail().site, "normalize payment bytes");
+    site.b[0x608] = 0;
+    site.b[0x609] = 1;
+    const auto dollars = Detail();
+    Check(dollars.site.dollars && !dollars.site.rubles && rubles.site != dollars.site, "record dollar payment separately");
+    site.b[0x609] = 0;
+    site.b[0x879] = 1;
+    Check(Detail().site.stopped && Detail().site != initial.site, "record stopped site");
+    Put(site.b + GAME_BUILDING_PROGRESS_OFFSET, 1.0f);
+    const auto finished = Detail();
+    site.b[0x879] = 0;
+    site.b[0x608] = 1;
+    Check(!finished.site.valid && finished.site == Detail().site, "ignore old construction flags for completed buildings");
+    Put(site.b + GAME_BUILDING_PROGRESS_OFFSET, 0.0f);
+    Put(site.b + 0x618, site.stage);
+    const auto noStages = Detail();
+    site.b[0x608] = 0;
+    Put(site.b + 0x618, site.stage + 1);
+    Check(!noStages.site.valid && noStages.site == Detail().site, "ignore incomplete or missing stages");
+    Put(site.b + 0x618, site.stage + sizeof(site.stage));
+}
+
 int main()
 {
     std::vector<BYTE> image(GAME_WORLD_RVA + 0x13000);
@@ -71,6 +115,7 @@ int main()
     BYTE* sites[] = { a.b, b.b };
     Put(g_exeBase + GAME_BUILDINGS_BEGIN_RVA, sites);
     Put(g_exeBase + GAME_BUILDINGS_END_RVA, sites + 2);
+    CheckDetails(a);
     const auto both = Buildings();
     Put(a.b + GAME_BUILDING_POS_OFFSET, 40.0f);
     Put(b.b + GAME_BUILDING_POS_OFFSET, 20.0f);
@@ -129,12 +174,14 @@ int main()
     Check(unreadable != nullptr, "unreadable page allocated");
     Put(a.b + GAME_BUILDING_TYPE_OFFSET, unreadable);
     Check(Buildings() == untyped, "unreadable type does not lose the whole sample");
+    Check(!Detail().site.valid, "unreadable construction type preserves the other records");
     if (unreadable) VirtualFree(unreadable, 0, MEM_RELEASE);
     Put(a.b + GAME_BUILDING_TYPE_OFFSET, a.type);
     Put(a.b + GAME_BUILDING_POS_OFFSET, std::numeric_limits<float>::quiet_NaN());
     const auto invalid = Buildings();
     Put(a.b + GAME_BUILDING_POS_OFFSET, 500000.0f);
     Check(Buildings() == invalid, "invalid positions");
+    Check(!Detail().site.valid, "exclude invalid positions from site detail");
 
     if (!failures) puts("Construction checks passed.");
     return failures ? 1 : 0;
