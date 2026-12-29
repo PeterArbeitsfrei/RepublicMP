@@ -333,9 +333,10 @@ static void Compare(const Range& r, bool click)
 static unsigned g_worldAt[WORLD_WORDS];
 static int g_worldCount = 0;
 static unsigned g_auth[WORLD_WORDS], g_stale[WORLD_WORDS], g_sent[WORLD_WORDS];
-static unsigned long long g_staleFrame[WORLD_WORDS]; // the interface frame the menu last wrote it without a click
+static unsigned long long g_staleFrame[WORLD_WORDS]; // last frame the menu repeated a known stale value
 static bool g_sentValid[WORLD_WORDS], g_authReady = false, g_worldFrame = false;
-static unsigned long long g_worldEpoch = 0, g_worldFrames = 0;
+static unsigned g_worldLoad = ~0u;
+static unsigned long long g_worldFrames = 0;
 
 static void WorldWords()
 {
@@ -344,22 +345,24 @@ static void WorldWords()
         for (unsigned at = w.at; at + 4 <= w.at + w.size && g_worldCount < WORLD_WORDS; at += 4) g_worldAt[g_worldCount++] = at;
 }
 
-static void WorldFrame(bool click)
+// The loaded values are shared. The very first menu pass may already rewrite
+// them from a private copy, or contain a real click, so read them before it.
+static bool StartWorld()
 {
     WorldWords();
+    for (int i = 0; i < g_worldCount; i++) {
+        if (!Copy(&g_auth[i], World() + g_worldAt[i], 4)) return false;
+        g_stale[i] = g_auth[i];
+        g_staleFrame[i] = 0;
+        g_sentValid[i] = false;
+    }
+    return true;
+}
+
+static void WorldFrame(bool click)
+{
     BYTE* world = World();
     ++g_worldFrames;
-    if (!g_authReady) {
-        // The session's start: both PCs loaded the same save.
-        for (int i = 0; i < g_worldCount; i++) {
-            Copy(&g_auth[i], world + g_worldAt[i], 4);
-            g_stale[i] = g_auth[i];
-            g_staleFrame[i] = 0;
-            g_sentValid[i] = false;
-        }
-        g_authReady = true;
-        return;
-    }
     SwitchMsg m;
     memset(&m, 0, sizeof(m));
     m.building = kNoRef;
@@ -372,7 +375,7 @@ static void WorldFrame(bool click)
             m.words[m.count++] = { g_worldAt[i], g_auth[i], cur };
             g_sent[i] = cur;
             g_sentValid[i] = true;
-        } else if (!click) {
+        } else if (!click || menuWrote) {
             g_stale[i] = cur;
             g_staleFrame[i] = g_worldFrames;
         }
@@ -386,23 +389,27 @@ void BuildingSwitches_Before(bool simBusy)
 {
     g_taken = false;
     g_worldFrame = false;
-    if (!Commands_Capturing()) g_authReady = false; // the next session takes its own start
+    if (!Commands_Capturing() || Determinism_WorldLoading()) {
+        g_authReady = false;
+        return;
+    }
     if (!Commands_TakeUi() || simBusy) return;
     // Learned UI noise belongs to the loaded world. Keeping it across loads
     // can suppress a real setting because an older city's UI changed that word.
-    static unsigned noiseLoad = ~0u;
     unsigned load = Determinism_WorldLoads();
-    if (load != noiseLoad) {
+    if (load != g_worldLoad) {
+        g_authReady = false;
         g_noiseBuilding.clear();
         for (auto& noise : g_noiseSlot) noise.clear();
         g_noiseWorld.clear();
         g_noiseLogged = g_heapLogged = g_leftLogged = 0;
         g_frame = 0;
-        noiseLoad = load;
+        g_worldLoad = load;
     }
     g_click = Clicked();
     g_epoch = Commands_ApplyEpoch();
     g_worldFrame = true;
+    if (!g_authReady) g_authReady = StartWorld();
     if (!g_click && (++g_frame % SAMPLE_EVERY) != 0) return;
     g_taken = TakeSnapshot();
 }
@@ -410,8 +417,9 @@ void BuildingSwitches_Before(bool simBusy)
 void BuildingSwitches_After(bool simBusy)
 {
     // A command made meanwhile (another thread) is not the interface's change.
-    bool same = !simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch;
-    if (g_worldFrame && same) WorldFrame(g_click);
+    bool same = !simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch &&
+                !Determinism_WorldLoading() && Determinism_WorldLoads() == g_worldLoad;
+    if (g_worldFrame && g_authReady && same) WorldFrame(g_click);
     g_worldFrame = false;
     if (!g_taken) return;
     g_taken = false;
