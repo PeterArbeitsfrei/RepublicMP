@@ -217,6 +217,7 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
     Get(world + BORDER_WESTERN, borders[1]);
     std::vector<BYTE> bytes;
     if (!ReadVec(copy + LINE_STATIONS, 8, bytes)) return "the stations cannot be read";
+    if (bytes.size() / 8 > MAX_STOPS) return "too many stations";
     w.u32((unsigned)(bytes.size() / 8));
     for (size_t i = 0; i < bytes.size(); i += 8) {
         U64 s = *(U64*)&bytes[i];
@@ -278,28 +279,31 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
     }
 
     if (!ReadVec(copy + LINE_MEASURES, 4, bytes)) return "the measures cannot be read";
+    if (bytes.size() / 4 > MAX_STOPS) return "too many measures";
     w.u32((unsigned)(bytes.size() / 4));
     w.raw(bytes.data(), bytes.size());
     if (!ReadVec(copy + LINE_COUNTS, 4, bytes)) return "the counts cannot be read";
+    if (bytes.size() / 4 > MAX_STOPS) return "too many counts";
     w.u32((unsigned)(bytes.size() / 4));
     w.raw(bytes.data(), bytes.size());
     return nullptr;
 }
 
-// The block's loop writes the line's vehicles' +66c on the clicking PC too: kept and put back.
-static U64 g_keptLine = 0;
+// The window's inline loop runs even if we refuse the Accept. Its local
+// vehicle list is not encoded and isn't subject to the command's element cap.
 static std::vector<std::pair<U64, unsigned>> g_keptMeasures;
 
 static void KeepMeasures(U64 line)
 {
     g_keptMeasures.clear();
-    g_keptLine = line;
-    std::vector<BYTE> bytes;
-    if (!ReadVec(line + LINE_VEHICLES, 8, bytes)) return;
-    for (size_t i = 0; i < bytes.size(); i += 8) {
-        U64 v = *(U64*)&bytes[i];
+    U64 list[2] = {};
+    if (!line || !Read(list, line + LINE_VEHICLES, sizeof(list))) return;
+    if (!list[0] || list[1] < list[0] || (list[1] - list[0]) % sizeof(U64)) return;
+    for (U64 at = list[0]; at < list[1]; at += sizeof(U64)) {
+        U64 v = 0;
+        if (!Get(at, v)) break;
         unsigned m = 0;
-        if (Get(v + 0x66C, m)) g_keptMeasures.push_back(std::make_pair(v, m));
+        if (v && Get(v + 0x66C, m)) g_keptMeasures.push_back(std::make_pair(v, m));
     }
 }
 
@@ -308,11 +312,11 @@ void LineAccept_RestoreMeasures()
     for (const auto& k : g_keptMeasures)
         if (ReadablePtr((const void*)(k.first + 0x66C), 4)) *(unsigned*)(k.first + 0x66C) = k.second;
     g_keptMeasures.clear();
-    g_keptLine = 0;
 }
 
 bool LineAccept_Capture(U64 line, U64 copy)
 {
+    KeepMeasures(line);
     if (!Ready()) {
         Logf("republicmp  LINE: accept not shared - a game routine differs; nothing is done");
         return true;
@@ -323,7 +327,6 @@ bool LineAccept_Capture(U64 line, U64 copy)
         Logf("republicmp  LINE: accept not shared - %s; nothing is done", why);
         return true;
     }
-    KeepMeasures(line);
     Commands_Submit(LS_CMD_LINE_ACCEPT, w.b.data(), w.b.size());
     return true;
 }
