@@ -6,6 +6,7 @@
 #include "../game/window_focus.h"
 #include "../game/world.h"
 #include "../game/camera.h"
+#include "../ui/chat.h"
 #include "../ui/sync_block.h"
 #include "../game/imgui_hook.h"
 #include "imgui.h"
@@ -51,21 +52,36 @@ static const ImU32 kColors[PROFILE_MAX_PLAYERS] = {
 };
 static const ImU32 kOwnColor = IM_COL32(255, 255, 255, 255);
 
-static bool PingKeyAllowed(int vk)
+// GetAsyncKeyState reports both the generic and the side-specific key
+// on one press. Left and right on their own can still do different things.
+static bool ModifierIncludes(int generic, int side)
 {
-    return vk > 0 && vk < 0xFF && vk != VK_LBUTTON && vk != VK_RBUTTON && vk != VK_ESCAPE && vk != VK_INSERT;
+    return (generic == VK_SHIFT && (side == VK_LSHIFT || side == VK_RSHIFT)) ||
+           (generic == VK_CONTROL && (side == VK_LCONTROL || side == VK_RCONTROL)) ||
+           (generic == VK_MENU && (side == VK_LMENU || side == VK_RMENU));
+}
+
+bool Presence_KeyAllowed(int vk, int other)
+{
+    return vk > 0 && vk < 0xFF && vk != VK_LBUTTON && vk != VK_RBUTTON && vk != VK_ESCAPE && vk != VK_INSERT &&
+           vk != other && !ModifierIncludes(vk, other) && !ModifierIncludes(other, vk);
+}
+
+static int SavedPingKey()
+{
+    int key = Profile_GetInt("overlay", "ping_key", DEFAULT_PING_KEY);
+    return Presence_KeyAllowed(key, 0) ? key : DEFAULT_PING_KEY;
 }
 
 void Presence_Bind(const ModHost* host)
 {
     ModHost_Bind(host);
+    g_pingKey = SavedPingKey();
     if (!g_marksReady) {
         InitializeCriticalSection(&g_marksLock);
         g_marksReady = true;
     }
     g_showCursors = Profile_GetInt("overlay", "show_cursors", 1) != 0;
-    int key = Profile_GetInt("overlay", "ping_key", DEFAULT_PING_KEY);
-    g_pingKey = PingKeyAllowed(key) ? key : DEFAULT_PING_KEY;
 }
 
 bool Presence_GetShowCursors() { return g_showCursors; }
@@ -76,11 +92,12 @@ void Presence_SetShowCursors(bool on)
     Profile_SetInt("overlay", "show_cursors", on ? 1 : 0);
 }
 
-int Presence_GetPingKey() { return g_pingKey; }
+// Chat checks its saved key before Commands_Bind initializes presence.
+int Presence_GetPingKey() { return g_marksReady ? g_pingKey : SavedPingKey(); }
 
 bool Presence_SetPingKey(int vk)
 {
-    if (!PingKeyAllowed(vk)) return false;
+    if (!Presence_KeyAllowed(vk, Chat_GetKey())) return false;
     g_pingKey = vk;
     Profile_SetInt("overlay", "ping_key", vk);
     return true;

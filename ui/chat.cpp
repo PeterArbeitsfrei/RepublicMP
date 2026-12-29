@@ -81,12 +81,6 @@ static int g_focusIn = 0;     // frames until the input takes the keys (0: not a
 static bool g_typing = false; // last frame
 static int g_scroll = 0;      // lines scrolled up from the newest
 
-static bool KeyAllowed(int vk)
-{
-    return vk > 0 && vk < 0xFF && vk != VK_LBUTTON && vk != VK_RBUTTON && vk != VK_ESCAPE && vk != VK_INSERT &&
-           vk != Presence_GetPingKey();
-}
-
 void Chat_Bind(const ModHost* host)
 {
     ModHost_Bind(host);
@@ -97,7 +91,9 @@ void Chat_Bind(const ModHost* host)
     int mode = Profile_GetInt("overlay", "chat_mode", CHAT_OPEN);
     g_mode = mode == CHAT_ICON || mode == CHAT_HIDDEN ? mode : CHAT_OPEN;
     int key = Profile_GetInt("overlay", "chat_key", DEFAULT_CHAT_KEY);
-    g_key = KeyAllowed(key) ? key : DEFAULT_CHAT_KEY;
+    // A missing or conflicting chat binding still needs a free key if Enter pings.
+    int ping = Presence_GetPingKey();
+    g_key = Presence_KeyAllowed(key, ping) ? key : (ping == DEFAULT_CHAT_KEY ? VK_OEM_3 : DEFAULT_CHAT_KEY);
     g_style = Profile_GetInt("overlay", "chat_style", 1) == 0 ? 0 : 1;
     int x = Profile_GetInt("overlay", "chat_icon_x", -1), y = Profile_GetInt("overlay", "chat_icon_y", -1);
     if (x >= 0 && y >= 0) {
@@ -110,7 +106,7 @@ int Chat_GetKey() { return g_key; }
 
 bool Chat_SetKey(int vk)
 {
-    if (!KeyAllowed(vk)) return false;
+    if (!Presence_KeyAllowed(vk, Presence_GetPingKey())) return false;
     g_key = vk;
     Profile_SetInt("overlay", "chat_key", vk);
     return true;
