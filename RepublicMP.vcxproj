@@ -385,6 +385,7 @@
     <ClInclude Include="transport\network.h" />
     <ClInclude Include="transport\steam_net.h" />
     <ClInclude Include="transport\steam_lobby.h" />
+    <ClInclude Include="session\resync_timer.h" />
     <ClInclude Include="session\save_sync.h" />
     <ClInclude Include="ui\main_menu.h" />
     <ClInclude Include="ui\debug_window.h" />

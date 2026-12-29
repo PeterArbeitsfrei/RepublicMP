@@ -2,6 +2,7 @@
 // RepublicMP by E3418 and Sohn (juniorsohn); all authors in README.md.
 // See save_sync.h.
 #include "save_sync.h"
+#include "resync_timer.h"
 #include "../core/version.h"
 #include "game_speed.h"
 #include "../game/save_load.h"
@@ -74,7 +75,6 @@ static volatile ULONGLONG g_sessionStartTick = 0;
 static volatile bool g_resyncRequested = false; // host: the button
 static volatile bool g_resyncing = false;
 static volatile int g_desyncResyncSeconds = 60;    // re-sync this long after a desync (-1 off)
-static volatile ULONGLONG g_desyncSince = 0;       // GetTickCount64 of the desync this session saw (0 none)
 static volatile ULONGLONG g_lastWorldSentTick = 0; // host: when the players last got the world
 // Every PC loads the sent save with the determinism layer on and runs the
 // same ticks (lockstep/lockstep_net).
@@ -278,14 +278,26 @@ static void CloseLockstep()
     Determinism_EndSession();
 }
 
+// Manual requests (including a change of rules) survive recovery.
+static bool CheckResync(bool host, ULONGLONG& reported)
+{
+    ResyncTimer timer(g_desyncResyncSeconds);
+    if (timer.message[0] && timer.since != reported)
+        SaveStatus("[LOCKSTEP] %s", timer.message);
+    reported = timer.since;
+    if (!host || !timer.ShouldResync(g_resyncRequested)) return false;
+    g_resyncRequested = false;
+    SaveStatus(timer.due ? "[HOST] the games differ - re-syncing" : "[HOST] re-syncing");
+    return true;
+}
+
 // Player, in the game: blocks while the session is live. Returns why it
 // ended (nullptr = the local player stopped it, kResyncReason = a re-sync the
 // host announced).
 static const char* MonitorLockstep(bool client)
 {
-    bool reported = false;
+    ULONGLONG reported = 0;
     ULONGLONG lastPing = 0;
-    g_desyncSince = 0;
     while (LockstepNet_IsConnected()) {
         if (g_disconnectRequested) return nullptr;
         ULONGLONG now = GetTickCount64();
@@ -300,18 +312,7 @@ static const char* MonitorLockstep(bool client)
             SaveSync_OnResyncAnnounced();
             return kResyncReason;
         }
-        const char* desync = LockstepNet_Desync();
-        if (desync[0] && !reported) {
-            reported = true;
-            g_desyncSince = now;
-            SaveStatus("[LOCKSTEP] %s", desync);
-        }
-        // In lockstep the games match or not: a re-sync comes on request, or a set time after a desync.
-        int delay = g_desyncResyncSeconds;
-        bool onDesync = desync[0] && delay >= 0 && now - g_desyncSince >= (ULONGLONG)delay * 1000;
-        if (!client && (g_resyncRequested || onDesync)) {
-            g_resyncRequested = false;
-            SaveStatus(onDesync ? "[HOST] the games differ - re-syncing" : "[HOST] re-syncing");
+        if (CheckResync(!client, reported)) {
             LockstepNet_SendResync();
             Sleep(RESYNC_ANNOUNCE_FLUSH_MS);
             g_resyncing = true;
@@ -1079,10 +1080,9 @@ static void Gather(std::vector<Joiner>& batch, int room, const std::vector<std::
 static const char* MonitorLockstepHost(std::vector<Joiner>& batch)
 {
     static char s_why[96];
-    bool reported = false;
+    ULONGLONG reported = 0;
     ULONGLONG lastPing = 0;
     int players = LockstepNet_PeerCount();
-    g_desyncSince = 0;
     while (!g_disconnectRequested) {
         ULONGLONG now = GetTickCount64();
         if (now - lastPing >= 1000) {
@@ -1102,20 +1102,7 @@ static const char* MonitorLockstepHost(std::vector<Joiner>& batch)
             _snprintf_s(s_why, sizeof(s_why), _TRUNCATE, "every player left");
             return s_why;
         }
-        const char* desync = LockstepNet_Desync();
-        if (desync[0] && !reported) {
-            reported = true;
-            g_desyncSince = now;
-            SaveStatus("[LOCKSTEP] %s", desync);
-        }
-        // The games match or not: a re-sync comes on request, or a set time after a desync.
-        int delay = g_desyncResyncSeconds;
-        bool onDesync = desync[0] && delay >= 0 && now - g_desyncSince >= (ULONGLONG)delay * 1000;
-        if (g_resyncRequested || onDesync) {
-            g_resyncRequested = false;
-            SaveStatus(onDesync ? "[HOST] the games differ - re-syncing" : "[HOST] re-syncing");
-            return kResyncReason;
-        }
+        if (CheckResync(true, reported)) return kResyncReason;
         // Room for more: a new player joins through a re-sync of everyone.
         if (count < SaveSync_MaxPlayers() - 1) {
             if (OpenListener()) {
@@ -1603,7 +1590,6 @@ void SaveSync_StartHost(int gameMode)
     g_resyncing = false;
     // A session this PC was a player in before showed its host, its ping and
     // its re-sync countdown here while this host waited for players.
-    g_desyncSince = 0;
     LockstepNet_ForgetSession();
     Chat_ResetSession();
     g_sessionStartTick = GetTickCount64();
@@ -1622,7 +1608,6 @@ void SaveSync_StartClient(const char* hostIp)
     g_isHost = false;
     g_gameMode = SESSION_MODE_COOP; // the host's hello says
     g_resyncing = false;
-    g_desyncSince = 0;
     LockstepNet_ForgetSession();
     Chat_ResetSession();
     g_sessionStartTick = GetTickCount64();
@@ -1659,11 +1644,7 @@ int SaveSync_GetDesyncResyncSeconds() { return g_desyncResyncSeconds; }
 
 ULONGLONG SaveSync_GetMsUntilDesyncResync()
 {
-    int delay = g_desyncResyncSeconds;
-    ULONGLONG since = g_desyncSince;
-    if (!g_isHost || !since || delay < 0 || !LockstepNet_Desync()[0]) return 0;
-    ULONGLONG elapsed = GetTickCount64() - since, wait = (ULONGLONG)delay * 1000;
-    return elapsed >= wait ? 1 : wait - elapsed;
+    return g_isHost ? ResyncTimer(g_desyncResyncSeconds).remainingMs : 0;
 }
 
 bool SaveSync_IsResyncing() { return g_resyncing; }

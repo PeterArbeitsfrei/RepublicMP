@@ -45,7 +45,7 @@ enum LockstepMsgType {
     LS_STATE = 9, // host -> player: LsState
     LS_BYE = 10,  // either way: leaving
     LS_PING = 11,  // either way: still here (LsPing; a request is answered with the same time)
-    LS_DESYNC = 12, // host -> player: the first state difference (text)
+    LS_DESYNC = 12, // host -> player: first difference (text), empty on recovery
     LS_HELLO = 13,  // player -> host, first: LsHello
     LS_PLAYERS = 14, // host -> player: LsPlayers (once a second)
     LS_MARK = 15,    // either way: LsMark, a cursor or ping (lockstep/presence; the host passes it on)
@@ -91,6 +91,7 @@ struct Peer {
     LsHash early[LS_HASH_KEEP];   // host: summaries that came before the host's own
     int earlyCount;
     unsigned long long lastMatched;
+    unsigned long long lastCompared;
     bool differsAfterDesync;      // host, after a desync: the last comparison still differed
     CRITICAL_SECTION sendLock;
 };
@@ -277,9 +278,21 @@ static void DumpRecords(unsigned long long tick, const char* what)
     }
     out.Flush();
 }
+// Written on the game thread (host) or receive thread (client). Publish
+// the message and its start together for the session and UI threads.
+static SRWLOCK g_desyncLock = SRWLOCK_INIT;
 static char g_desync[256] = "";
+static ULONGLONG g_desyncSince = 0;
+static void SetDesync(const char* text)
+{
+    AcquireSRWLockExclusive(&g_desyncLock);
+    strncpy_s(g_desync, text, _TRUNCATE);
+    g_desyncSince = text[0] ? GetTickCount64() : 0;
+    ReleaseSRWLockExclusive(&g_desyncLock);
+}
 static char g_lastRefusal[320] = ""; // the host's last accept: why a player was refused
 static unsigned long long g_desyncTick = 0; // the tick of g_desync
+static unsigned long long g_lastDifferingTick = 0; // host, latest difference across all players
 static bool g_moneyDriftLogged = false; // a money difference under the tolerance was logged once
 
 // Player side.
@@ -369,14 +382,22 @@ static void Dispatch(LsMessage& m)
         return;
     }
     if (m.type == LS_DESYNC) {
-        size_t n = m.data.size() < sizeof(g_desync) - 1 ? m.data.size() : sizeof(g_desync) - 1;
-        memcpy(g_desync, m.data.data(), n);
-        g_desync[n] = 0;
-        Logf("republicmp  LOCKSTEP: the host reports - %s", g_desync);
+        if (g_isHost) return;
+        if (m.data.empty()) {
+            SetDesync("");
+            Logf("republicmp  LOCKSTEP: all players match again");
+            return;
+        }
+        char text[sizeof(g_desync)];
+        size_t n = m.data.size() < sizeof(text) - 1 ? m.data.size() : sizeof(text) - 1;
+        memcpy(text, m.data.data(), n);
+        text[n] = 0;
+        SetDesync(text);
+        Logf("republicmp  LOCKSTEP: the host reports - %s", text);
         unsigned long long tick = 0;
-        if (sscanf_s(g_desync, "the games differ after tick %llu", &tick) == 1) {
+        if (sscanf_s(text, "the games differ after tick %llu", &tick) == 1) {
             Determinism_DumpMoneyTrace(tick);
-            DumpRecords(tick, g_desync);
+            DumpRecords(tick, text);
         }
         return;
     }
@@ -555,14 +576,16 @@ static void ResetState()
         p.rttKnown = false;
         p.earlyCount = 0;
         p.lastMatched = 0;
+        p.lastCompared = 0;
+        p.differsAfterDesync = false;
     }
     g_peerSlots = 0;
     g_pauseToggles = 0;
     g_speedRequest = 0;
     g_stateSent = false;
     memset(g_ownHashes, 0, sizeof(g_ownHashes));
-    g_desync[0] = 0;
-    g_desyncTick = 0;
+    SetDesync("");
+    g_desyncTick = g_lastDifferingTick = 0;
     g_moneyDriftLogged = false;
     g_grants.clear();
     g_hostStateKnown = false;
@@ -749,8 +772,8 @@ const char* LockstepNet_LastRefusal() { return g_lastRefusal; }
 void LockstepNet_ForgetSession()
 {
     g_isHost = false;
-    g_desync[0] = 0;
-    g_desyncTick = 0;
+    SetDesync("");
+    g_desyncTick = g_lastDifferingTick = 0;
     g_moneyDriftLogged = false;
     if (!g_locksReady) return;
     EnterCriticalSection(&g_listLock);
@@ -772,7 +795,15 @@ bool LockstepNet_CommandsReady()
     return InterlockedCompareExchange(&g_commandsReady, 0, 0) != 0 && LockstepNet_IsConnected();
 }
 bool LockstepNet_IsHost() { return g_isHost; }
-const char* LockstepNet_Desync() { return g_desync; }
+const char* LockstepNet_Desync(ULONGLONG* since)
+{
+    static thread_local char snapshot[sizeof(g_desync)];
+    AcquireSRWLockShared(&g_desyncLock);
+    memcpy(snapshot, g_desync, sizeof(snapshot));
+    if (since) *since = g_desyncSince;
+    ReleaseSRWLockShared(&g_desyncLock);
+    return snapshot;
+}
 
 unsigned long long LockstepNet_LastMatchedTick()
 {
@@ -802,11 +833,21 @@ static bool MoneyMatches(double a, double b)
     return g_moneyTolerance && d > -MONEY_TOLERANCE && d < MONEY_TOLERANCE;
 }
 
-// After the first difference only that tick is still compared: the log tells
-// which players differ and which match (one PC alone or everyone).
+// Every connected player must match strictly after the last bad comparison.
+// A missing reply or a match from another player at the bad tick is insufficient.
+static void CheckRecovery()
+{
+    if (!g_desyncTick || LockstepNet_LastMatchedTick() <= g_lastDifferingTick) return;
+    g_desyncTick = g_lastDifferingTick = 0;
+    SetDesync("");
+    Logf("republicmp  LOCKSTEP: all players match again - automatic re-sync cancelled");
+    Broadcast(LS_DESYNC, nullptr, 0);
+}
+
 static void Compare(int index, const LsHash& theirs)
 {
     Peer& peer = g_peers[index];
+    if (!g_isHost || !peer.connected || theirs.tick <= peer.lastCompared) return;
     const OwnHash* mine = nullptr;
     for (const OwnHash& h : g_ownHashes)
         if (h.valid && h.tick == theirs.tick) mine = &h;
@@ -832,38 +873,41 @@ static void Compare(int index, const LsHash& theirs)
     if (a.hashVehicles != b.hashVehicles) strcat_s(what, "vehicles ");
     if (a.hashCitizens != b.hashCitizens) strcat_s(what, "citizens ");
     if (a.hashJobs != b.hashJobs) strcat_s(what, "waste trucks' jobs ");
-    if (g_desync[0] && theirs.tick != g_desyncTick) {
+    peer.lastCompared = theirs.tick;
+    bool differs = what[0] != 0;
+    bool changed = peer.differsAfterDesync != differs;
+    peer.differsAfterDesync = differs;
+    if (!differs) peer.lastMatched = theirs.tick;
+    else if (theirs.tick > g_lastDifferingTick) g_lastDifferingTick = theirs.tick;
+    if (g_desyncTick && theirs.tick != g_desyncTick) {
         // Later ticks: the games go on differing, or match again - a
         // difference of that moment only (something one PC alone listed then).
-        bool differs = what[0] != 0;
-        if (differs != peer.differsAfterDesync) {
-            peer.differsAfterDesync = differs;
+        if (changed) {
             if (differs) Logf("republicmp  LOCKSTEP:   %s differs again after tick %llu: %s", peer.nick, theirs.tick, what);
             else Logf("republicmp  LOCKSTEP:   %s matches the host again after tick %llu", peer.nick, theirs.tick);
         }
+        if (!differs) CheckRecovery();
         return;
     }
-    if (g_desync[0]) {
+    if (g_desyncTick) {
         if (what[0]) Logf("republicmp  LOCKSTEP:   %s differs too after tick %llu: %s(rubles %.4f dollars %.4f)", peer.nick,
                           theirs.tick, what, b.rub, b.usd);
         else Logf("republicmp  LOCKSTEP:   %s matches the host after tick %llu", peer.nick, theirs.tick);
         return;
     }
-    if (!what[0]) {
-        peer.lastMatched = theirs.tick;
-        return;
-    }
+    if (!differs) return;
     g_desyncTick = theirs.tick;
-    peer.differsAfterDesync = true;
     for (int i = 0; i < g_peerSlots; i++)
         if (i != index && g_peers[i].connected && g_peers[i].lastMatched >= theirs.tick)
             Logf("republicmp  LOCKSTEP:   %s matches the host after tick %llu", g_peers[i].nick, theirs.tick);
-    _snprintf_s(g_desync, sizeof(g_desync), _TRUNCATE, "the games differ after tick %llu: %s(%s)", theirs.tick, what, peer.nick);
-    Logf("republicmp  LOCKSTEP: DESYNC - %s (host: buildings %d vehicles %d citizens %d, %s: %d %d %d)", g_desync,
+    char text[sizeof(g_desync)];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "the games differ after tick %llu: %s(%s)", theirs.tick, what, peer.nick);
+    SetDesync(text);
+    Logf("republicmp  LOCKSTEP: DESYNC - %s (host: buildings %d vehicles %d citizens %d, %s: %d %d %d)", text,
          a.buildings, a.vehicles, a.citizens, peer.nick, b.buildings, b.vehicles, b.citizens);
     Logf("republicmp  LOCKSTEP:   host day %d %.4f rubles %.4f dollars %.4f, %s day %d %.4f rubles %.4f dollars %.4f", a.day,
          a.dayProgress, a.rub, a.usd, peer.nick, b.day, b.dayProgress, b.rub, b.usd);
-    Broadcast(LS_DESYNC, g_desync, strlen(g_desync)); // every player shows it too
+    Broadcast(LS_DESYNC, text, strlen(text)); // every player shows it too
     Determinism_DumpMoneyTrace(theirs.tick);
     DumpRecords(theirs.tick, what);
 }
@@ -952,6 +996,7 @@ void LockstepNet_Poll()
     }
     // One message that fails (core/guard.h) is lost, not the session.
     for (LsMessage& m : in) Guard_Call("a lockstep message", [&m] { HandleMessage(m); });
+    if (g_isHost) CheckRecovery(); // a player may have left without another hash
 }
 
 bool LockstepNet_MayRun(unsigned long long tick)

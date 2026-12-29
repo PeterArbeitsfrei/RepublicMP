@@ -84,7 +84,7 @@ void SaveSync_RequestDisconnect();
 // Host, player in the game: re-sync now (no-op otherwise).
 void SaveSync_RequestResync();
 
-// Host: re-sync this many seconds after the games differ (-1: never by itself).
+// Host: re-sync after this delay if the difference persists (-1: never by itself).
 void SaveSync_SetDesyncResyncSeconds(int seconds);
 int SaveSync_GetDesyncResyncSeconds();
 // Host: ms until that re-sync (0: none pending).
