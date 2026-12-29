@@ -20,6 +20,11 @@ void BuildModes_Bind(const ModHost* host);
 // Once a frame, before the commands due are made: this PC's change becomes a command.
 void BuildModes_Collect();
 
+// A UI button can arrive while a tick or command has borrowed the world
+// settings. Read this PC's choice, or refuse across a world change.
+struct BuildMode;
+bool BuildModes_ReadUi(BuildMode& mode);
+
 // A tick's own code runs between the two, a command of `player` between the others.
 void BuildModes_SimBegin();
 void BuildModes_SimEnd();

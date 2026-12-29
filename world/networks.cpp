@@ -6,6 +6,7 @@
 #include "local_builds.h" // g_origRoadCommit
 #include "view_list_scope.h"
 #include "menus_closed.h"
+#include "../lockstep/build_modes.h"
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 #include <vector>
@@ -2023,25 +2024,24 @@ static __int64 PlanStartCommon(bool exceptGroup, void* ret, __int64 network, uns
                                unsigned char rubles, __int64 count, __int64 group)
 {
     PlanStartFn orig = exceptGroup ? g_origPlanStartExcept : g_origPlanStart;
-    // Lockstep: the button press becomes a command, made on every PC.
-    if (Commands_TakeLocal() && InterlockedCompareExchange(&g_applyingSegment, 0, 0) == 0 &&
-        (exceptGroup ? IsUiCall(ret, kPlanStartExceptUiReturns, sizeof(kPlanStartExceptUiReturns) / sizeof(kPlanStartExceptUiReturns[0]))
-                     : IsUiCall(ret, kPlanStartUiReturns, sizeof(kPlanStartUiReturns) / sizeof(kPlanStartUiReturns[0])))) {
-        int lsCategory = Networks_CategoryForManager(GetWorldThisPtr(), network);
-        if (lsCategory >= 0) {
-            NetPlanStartMsg m = {};
-            m.category = lsCategory;
-            m.exceptGroup = exceptGroup ? 1 : 0;
-            m.dollars = dollars ? 1 : 0;
-            m.rubles = rubles ? 1 : 0;
-            m.count = (int)count;
-            m.group = (int)group;
-            m.mode = BuildMode_Read();
-            Commands_Submit(LS_CMD_PLAN_START, &m, sizeof(m));
-            return 0;
-        }
+    // Menu clicks belong to the interface even while another thread is
+    // applying a road. Internal placement calls still start their own plans.
+    bool ui = exceptGroup ? IsUiCall(ret, kPlanStartExceptUiReturns, sizeof(kPlanStartExceptUiReturns) / sizeof(kPlanStartExceptUiReturns[0]))
+                          : IsUiCall(ret, kPlanStartUiReturns, sizeof(kPlanStartUiReturns) / sizeof(kPlanStartUiReturns[0]));
+    if (!ui || !Commands_TakeUi()) return orig(network, dollars, rubles, count, group);
+    NetPlanStartMsg m = {};
+    m.category = Networks_CategoryForManager(GetWorldThisPtr(), network);
+    if (m.category < 0 || !BuildModes_ReadUi(m.mode)) {
+        Logf("republicmp  NETWORKS: cannot capture the plan start in this world - no plans started");
+        return 0;
     }
-    return orig(network, dollars, rubles, count, group);
+    m.exceptGroup = exceptGroup ? 1 : 0;
+    m.dollars = dollars ? 1 : 0;
+    m.rubles = rubles ? 1 : 0;
+    m.count = (int)count;
+    m.group = (int)group;
+    Commands_Submit(LS_CMD_PLAN_START, &m, sizeof(m));
+    return 0;
 }
 
 static __int64 HookedPlanStart(__int64 network, unsigned char dollars, unsigned char rubles, __int64 count, __int64 group)
