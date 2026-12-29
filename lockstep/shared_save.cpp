@@ -129,6 +129,39 @@ void SharedSave_BeforeLate(unsigned char* world)
     Commands_Submit(LS_CMD_SAVE, &m, sizeof(m));
 }
 
+// Commands run before Prepare. A local save request may still be waiting for
+// Late, including a save-and-leave that stays with the game for several frames.
+// Borrow its fields for this command without consuming the local request.
+static void SaveAtBoundary(unsigned char* world, const char* name, unsigned char zip, bool autosave)
+{
+    char previous[NAME_BYTES];
+    memcpy(previous, world + NAME_OFFSET, NAME_BYTES);
+    unsigned char request = world[REQUEST_OFFSET], localZip = world[ZIP_OFFSET];
+    int count = *(int*)(world + COUNT_OFFSET), leave = *(int*)(world + LEAVE_OFFSET);
+    __try {
+        memset(world + NAME_OFFSET, 0, NAME_BYTES);
+        memcpy(world + NAME_OFFSET, name, strlen(name));
+        world[REQUEST_OFFSET] = 0;
+        world[ZIP_OFFSET] = zip;
+        *(int*)(world + COUNT_OFFSET) = 0;
+        *(int*)(world + LEAVE_OFFSET) = 0;
+        *(int*)world = 0; // the autosave timer
+        world[8] = 0;
+        ((SaveFn)(g_exeBase + SAVE_RVA))(world);
+    } __finally {
+        *(int*)(world + LEAVE_OFFSET) = leave;
+        if (request || autosave || AbnormalTermination()) {
+            memcpy(world + NAME_OFFSET, previous, NAME_BYTES);
+            *(int*)(world + COUNT_OFFSET) = count;
+            world[ZIP_OFFSET] = localZip;
+            world[REQUEST_OFFSET] = request;
+        } else {
+            world[PACKED_OFFSET] = world[ZIP_OFFSET];
+            *(unsigned short*)(world + REQUEST_OFFSET) = 0;
+        }
+    }
+}
+
 // This PC's next autosave slot, as the Late body writes it (314ec6..314ffe):
 // the name, the save, the counter and its wrap, the options saved; the name
 // the world had is put back. Its "autosaving" message is left out.
@@ -136,7 +169,7 @@ static bool Autosave()
 {
     if (!g_configInt || !g_configIntPtr) return false;
     unsigned char* world = g_exeBase + WORLD_RVA;
-    char name[NAME_BYTES], saved[NAME_BYTES];
+    char name[NAME_BYTES];
     ULONGLONG started = GetTickCount64();
     __try {
         int* counter = g_configIntPtr(Config(), "AUTOSAVE");
@@ -145,13 +178,7 @@ static bool Autosave()
         // A zipped autosave is packed by the save routine itself (42ccc6).
         if (!g_configInt(Config(), "AUTOSAVE_TO_ZIP") && !MakeSaveFolder(name))
             Logf("republicmp  SAVE: [%s] - its folder could not be made", name);
-        memcpy(saved, world + NAME_OFFSET, NAME_BYTES);
-        memset(world + NAME_OFFSET, 0, NAME_BYTES);
-        memcpy(world + NAME_OFFSET, name, strlen(name));
-        *(int*)world = 0; // the autosave timer
-        world[8] = 0;
-        ((SaveFn)(g_exeBase + SAVE_RVA))(world);
-        memcpy(world + NAME_OFFSET, saved, NAME_BYTES);
+        SaveAtBoundary(world, name, 0, true);
         ++*counter;
         int slots = g_configInt(Config(), "AUTOSAVE_NUM");
         if (*counter >= kAutosaveSlots[slots >= 0 && slots < 3 ? slots : 0]) *counter = 0;
@@ -180,15 +207,7 @@ bool SharedSave_ApplyCommand(const void* data, size_t size)
     if (!MakeSaveFolder(m.name)) Logf("republicmp  SAVE: [%s] - its folder could not be made", m.name);
     ULONGLONG started = GetTickCount64();
     __try {
-        memset(world + NAME_OFFSET, 0, NAME_BYTES);
-        memcpy(world + NAME_OFFSET, m.name, strlen(m.name));
-        world[ZIP_OFFSET] = m.zip;
-        *(int*)(world + COUNT_OFFSET) = 0;
-        *(int*)world = 0;  // the autosave timer
-        world[8] = 0;
-        ((SaveFn)(g_exeBase + SAVE_RVA))(world);
-        world[PACKED_OFFSET] = world[ZIP_OFFSET];
-        *(unsigned short*)(world + REQUEST_OFFSET) = 0;
+        SaveAtBoundary(world, m.name, m.zip, false);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  SAVE: [%s] faulted while saving", m.name);
         return false;
