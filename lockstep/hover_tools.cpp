@@ -2,6 +2,7 @@
 // See hover_tools.h. Follows SoylentGreed's hover tool route (RepublicLAN,
 // read against the disassembly of 1.1.1.9).
 #include "hover_tools.h"
+#include "build_menu_tools.h"
 #include "commands.h"
 #include "../world/view_list_scope.h"
 #include <math.h>
@@ -12,8 +13,6 @@ typedef unsigned __int64 U64;
 #define WORLD_RVA 0x9D4F10
 #define PRESS_RVA 0xA54E91
 #define SELECTED_OFFSET 0xD428
-#define MENU_OFFSET 0xD280
-#define MENU_STRIDE 0x2D0
 #define FLAG_OFFSET 0xFB9
 #define ROAD_NETWORK 0xF7A0
 #define RAIL_NETWORK 0xF908
@@ -217,15 +216,11 @@ static bool Capture(int kind, U64 world, HoverMsg& m, const char** why)
                 return false;
             }
         }
-        // The tool: its place in the build menu.
-        U64 record = Q(world + SELECTED_OFFSET), begin = Q(world + MENU_OFFSET), end = Q(world + MENU_OFFSET + 8);
-        if (!record || !begin || end < begin || record < begin || record >= end || (record - begin) % MENU_STRIDE) {
-            *why = "the selected tool is not a build menu record";
+        m.record = BuildMenuTools::Capture((const BYTE*)world, Q(world + SELECTED_OFFSET), m.name);
+        if (m.record < 0) {
+            *why = "cannot identify the selected build menu tool";
             return false;
         }
-        m.record = (int)((record - begin) / MENU_STRIDE);
-        memcpy(m.name, (const void*)record, NAME_BYTES);
-        m.name[NAME_BYTES - 1] = 0;
         m.hover = *(BYTE*)(world + FLAG_OFFSET) ? 1 : 0;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -346,7 +341,7 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(HoverMsg)) return false;
     HoverMsg m;
     memcpy(&m, data, sizeof(m));
-    m.name[NAME_BYTES - 1] = 0;
+    if (m.name[NAME_BYTES - 1]) return false;
     if (m.kind < 0 || m.kind >= KINDS || !HoverTools_Ready(m.kind)) return false;
     if (m.kind == JUNCTION ? (m.mode < 0 || m.mode > 2) : m.kind == RAIL_PLACE ? (m.mode < 0 || m.mode > 1) : m.mode != 0) return false;
     U64 world = (U64)World();
@@ -354,12 +349,8 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
     U64 record = 0;
     RawPick pick;
     __try {
-        U64 begin = Q(world + MENU_OFFSET), end = Q(world + MENU_OFFSET + 8);
-        if (m.record >= 0 && begin && end >= begin && (U64)m.record < (end - begin) / MENU_STRIDE) {
-            record = begin + (U64)m.record * MENU_STRIDE;
-            if (strncmp((const char*)record, m.name, NAME_BYTES - 1) != 0) record = 0;
-        }
-        if (!record) why = "the tool is not in this PC's build menu";
+        record = BuildMenuTools::Resolve((const BYTE*)world, m.record, m.name);
+        if (!record) why = "the tool is missing or ambiguous in this PC's build menu";
         else why = Resolve(world, m, pick);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         why = "a fault while resolving";

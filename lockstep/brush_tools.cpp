@@ -2,6 +2,7 @@
 // See brush_tools.h. Follows SoylentGreed's terrain tool route (RepublicLAN,
 // read against the disassembly of 1.1.1.9).
 #include "brush_tools.h"
+#include "build_menu_tools.h"
 #include "commands.h"
 #include <limits.h>
 #include <string.h>
@@ -14,8 +15,6 @@ typedef unsigned __int64 U64;
 #define PRESS_RVA 0xA54E91
 #define INPUT_RVA 0xA54B90      // C3D_INPUT
 #define SELECTED_OFFSET 0xD428
-#define MENU_OFFSET 0xD280      // the build menu's records: begin, end
-#define MENU_STRIDE 0x2D0       // name at +0
 static const unsigned kMenus[3] = { 0xFBC, 0xFBE, 0xFC3 };
 
 // World words of a sample and of the tool's state.
@@ -279,25 +278,6 @@ static void WriteSample(BYTE* world, const BrushSample& s, const BrushState& sta
     WriteState(world, state);
 }
 
-static int RecordPlace(U64 record, char name[NAME_BYTES])
-{
-    BYTE* world = World();
-    U64 begin = *(U64*)(world + MENU_OFFSET), end = *(U64*)(world + MENU_OFFSET + 8);
-    if (!record || !begin || end < begin || record < begin || record >= end || (record - begin) % MENU_STRIDE) return -1;
-    memcpy(name, (const void*)record, NAME_BYTES);
-    name[NAME_BYTES - 1] = 0;
-    return (int)((record - begin) / MENU_STRIDE);
-}
-
-static U64 RecordAt(int place, const char* name)
-{
-    BYTE* world = World();
-    U64 begin = *(U64*)(world + MENU_OFFSET), end = *(U64*)(world + MENU_OFFSET + 8);
-    if (place < 0 || !begin || end < begin || (U64)place >= (end - begin) / MENU_STRIDE) return 0;
-    U64 record = begin + (U64)place * MENU_STRIDE;
-    return strncmp((const char*)record, name, NAME_BYTES - 1) == 0 ? record : 0;
-}
-
 // ---------------------------------------------------------------------------
 // The clicking PC
 // ---------------------------------------------------------------------------
@@ -316,7 +296,7 @@ static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE p
     BYTE* w = (BYTE*)world;
     memset(&m, 0, sizeof(m));
     __try {
-        m.record = RecordPlace(*(U64*)(w + SELECTED_OFFSET), m.name);
+        m.record = BuildMenuTools::Capture(w, *(U64*)(w + SELECTED_OFFSET), m.name);
         if (m.record < 0) return false;
         ReadSample(w, m.sample);
         void* input = g_exeBase + INPUT_RVA;
@@ -366,7 +346,7 @@ static U64 Run(int kind, U64 world, U64 a2)
     *down = keptDown;
     *press = keptPress;
     if (!ok) {
-        Logf("republicmp  BRUSH: the selected tool is not a build menu record - nothing is done");
+        Logf("republicmp  BRUSH: cannot identify the selected build menu tool - nothing is done");
         return r;
     }
     // Another tool or mode: a new stroke.
@@ -459,16 +439,16 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(BrushMsg)) return false;
     BrushMsg m;
     memcpy(&m, data, sizeof(m));
-    m.name[NAME_BYTES - 1] = 0;
+    if (m.name[NAME_BYTES - 1]) return false;
     if (m.kind < 0 || m.kind >= KINDS || !BrushTools_Ready(m.kind)) return false;
     U64 record = 0;
     __try {
-        record = RecordAt(m.record, m.name);
+        record = BuildMenuTools::Resolve(World(), m.record, m.name);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         record = 0;
     }
     if (!record) {
-        Logf("republicmp  BRUSH: %s is not in this PC's build menu - not made", m.name);
+        Logf("republicmp  BRUSH: %s is missing or ambiguous in this PC's build menu - not made", m.name);
         return false;
     }
     // The tool's state: carried at the stroke's first sample, then as the replays left it.
