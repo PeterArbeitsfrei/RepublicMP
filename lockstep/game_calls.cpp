@@ -368,6 +368,61 @@ void GameCalls_Bind(const ModHost* host)
 static BYTE* World() { return g_exeBase + WORLD_RVA; }
 static U64 Q(U64 at) { return *(U64*)at; }
 
+// The remove call only takes a vehicle and a row. The third, unused argument
+// in GameCallMsg carries the route length, stop kind and destination check.
+// Never search for a shifted stop: a loop can visit the same station twice.
+enum { STOP_EMPTY, STOP_BUILDING, STOP_SOVIET, STOP_WESTERN, STOP_SIGNAL, STOP_ROAD, STOP_POINT,
+       STOP_OTHER_STATION, STOP_OTHER_NODE };
+struct StopKey {
+    unsigned count = 0;
+    BYTE kind = STOP_EMPTY;
+    RouteRef ref = kNoRef;
+    U64 station = 0; // local only, for RemoveStopAfter
+};
+
+static bool DescribeStop(U64 vehicle, unsigned index, StopKey& s)
+{
+    U64 begin = Q(vehicle + 0x680), end = Q(vehicle + 0x688);
+    if (!begin || end < begin || (end - begin) % 8 || (end - begin) / 8 > UINT_MAX) return false;
+    s.count = (unsigned)((end - begin) / 8);
+    if (index >= s.count) return false;
+    s.station = Q(begin + (U64)index * 8);
+    if (s.station) {
+        if (s.station == Q((U64)World() + 0x11B00)) s.kind = STOP_SOVIET;
+        else if (s.station == Q((U64)World() + 0x11AF8)) s.kind = STOP_WESTERN;
+        else s.kind = Ref_Building(s.station, s.ref) ? STOP_BUILDING : STOP_OTHER_STATION;
+        return true;
+    }
+    // A waypoint has a null station. Its node is in the parallel stop record.
+    U64 records = Q(vehicle + 0x638), limit = Q(vehicle + 0x640);
+    if (!records || limit < records || index >= (limit - records) / 0x198) return true;
+    U64 node = Q(records + (U64)index * 0x198 + 0x190);
+    if (!node) return true;
+    if (node == (U64)(g_exeBase + 0xA556B0)) {
+        // Go There shares one placeholder node for all points (go_there.cpp).
+        s.kind = STOP_POINT;
+        memcpy(&s.ref, (const void*)(vehicle + 0x728), sizeof(float) * 3);
+    } else if (Ref_Node(node, s.ref)) s.kind = STOP_SIGNAL;
+    else {
+        // Ref_Node knows rail and water. Preserve the ability to delete
+        // unlisted stops without carrying any PC's local pointer.
+        s.kind = STOP_OTHER_NODE;
+        U64 roads = Q((U64)World() + 0xF7A0);
+        if (roads) {
+            U64 first = Q(roads + 0x298), last = Q(roads + 0x2A0);
+            if (!first || last < first || (last - first) % 8 || (last - first) / 8 > INT_MAX) return true;
+            for (U64 p = first; p < last; p += 8)
+                if (Q(p) == node) {
+                    s.kind = STOP_ROAD;
+                    // The same X/Z words checked by junction_accept.cpp, plus the list position.
+                    s.ref = { *(unsigned*)(node + 4), (int)((p - first) / 8), *(unsigned*)(node + 12) };
+                    break;
+                }
+        }
+    }
+    return true;
+}
+
 typedef U64 (*CallFn)(U64, U64, U64, U64, U64, U64, U64);
 typedef U64 (*CallF3Fn)(U64, U64, float, U64, U64, U64, U64);
 typedef U64 (*CallF4Fn)(U64, U64, U64, float, U64, U64, U64);
@@ -754,6 +809,15 @@ static U64 Run(unsigned index, const U64* a)
     __try {
         if (s.special == CALL_DRAG && !(args[0] = *(U64*)(g_exeBase + DRAG_RVA))) why = "no vehicle is dragged";
         if (!why) why = Capture(index, args, m);
+        if (!why && s.special == CALL_REMOVE_STOP) {
+            StopKey stop;
+            if (!DescribeStop(args[0], m.values[1], stop)) why = "the stop is not on the route";
+            else {
+                m.values[2] = stop.count;
+                m.kinds[2] = stop.kind;
+                m.refs[2] = stop.ref;
+            }
+        }
         if (!why && s.special == CALL_WORKERS_RECOUNT) m.values[2] = *(unsigned*)(args[1] + WORKERS_PER_VEHICLE);
         if (!why && s.special == CALL_COPY_SOURCES && args[4]) {
             // vector<bool>: its words (begin at +0) and its size in bits (+18).
@@ -904,7 +968,11 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
             s.special != CALL_REPEATING && s.special != CALL_BORDER_STOP && s.special != CALL_WORKERS_RECOUNT &&
             s.special != CALL_COPY_SOURCES && s.special != CALL_RULE_EFFECT && s.special != CALL_REMOVE_STOP)
             why = "not a command site";
-        if (!why && s.special == CALL_REMOVE_STOP && Q(a[0] + 0x688) <= Q(a[0] + 0x680)) why = "the vehicle has no stops here";
+        StopKey stop;
+        if (!why && s.special == CALL_REMOVE_STOP &&
+            (!DescribeStop(a[0], m.values[1], stop) || stop.count != m.values[2] ||
+             stop.kind != m.kinds[2] || memcmp(&stop.ref, &m.refs[2], sizeof(stop.ref))))
+            why = "the selected stop changed";
         if (!why && s.special == CALL_COPY_SOURCES && (m.kinds[5] > COPY_MASK_BITS || (!a[4] && m.kinds[5])))
             why = "the source rows";
         if (!why) {
@@ -916,12 +984,6 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
             }
             if (s.special == CALL_WORKERS_RECOUNT) *(unsigned*)(a[1] + WORKERS_PER_VEHICLE) = m.values[2];
             if (s.special == CALL_COPY_SOURCES && a[4]) a[4] = (U64)mask;
-            U64 removedStation = 0;
-            if (s.special == CALL_REMOVE_STOP) {
-                U64 begin = Q(a[0] + 0x680);
-                if ((int)(unsigned)a[1] >= 0 && (U64)(unsigned)a[1] < (Q(a[0] + 0x688) - begin) / 8)
-                    removedStation = Q(begin + (U64)(unsigned)a[1] * 8);
-            }
             if (k >= 0) {
                 sliderAt = (U64*)((U64)World() + s.worldPointer);
                 sliderWas = *sliderAt;
@@ -939,7 +1001,10 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
                 ((DepotFn)(g_exeBase + SEND_TO_DEPOT))((U64)World(), a[1], 0, 0, 1, 1);
             }
             if (s.special == CALL_BORDER_STOP && (r & 0xff)) BorderStop(a[0], (int)(unsigned)a[2]);
-            if (s.special == CALL_REMOVE_STOP) RemoveStopAfter(a[0], removedStation);
+            if (s.special == CALL_REMOVE_STOP) {
+                if (r & 0xff) RemoveStopAfter(a[0], stop.station);
+                else why = "the game refused to remove the stop";
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         why = "the call faulted";
