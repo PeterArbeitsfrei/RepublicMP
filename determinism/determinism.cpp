@@ -590,7 +590,7 @@ static void CompareBuildings(int sample, const std::vector<BuildingRecord>& a, c
         const BuildingRecord& y = b[i];
         bool same = x.index == y.index && x.category == y.category && memcmp(x.pos, y.pos, 12) == 0 &&
                     SameFloat(x.progress, y.progress) && SameFloat(x.produced, y.produced) && x.workers == y.workers &&
-                    x.storage == y.storage;
+                    x.storage == y.storage && x.site == y.site;
         if (same) continue;
         if (!lines)
             Logf("republicmp  PROBE: buildings first differ at step %llu (sample %d), %zu/%zu listed - run 1 / run 2:",
@@ -598,6 +598,11 @@ static void CompareBuildings(int sample, const std::vector<BuildingRecord>& a, c
         Logf("republicmp  PROBE:   #%zu index %d/%d category %d at (%.2f,%.2f,%.2f): progress %.6f/%.6f produced %.6f/%.6f "
              "workers %d/%d storage %s", i, x.index, y.index, x.category, x.pos[0], x.pos[1], x.pos[2], x.progress,
              y.progress, x.produced, y.produced, x.workers, y.workers, x.storage == y.storage ? "same" : "DIFFERENT");
+        if (!(x.site == y.site))
+            Logf("republicmp  PROBE:     construction valid %d/%d at dm (%d,%d,%d)/(%d,%d,%d) "
+                 "rubles %d/%d dollars %d/%d stopped %d/%d",
+                 x.site.valid, y.site.valid, x.site.dm[0], x.site.dm[1], x.site.dm[2], y.site.dm[0], y.site.dm[1], y.site.dm[2],
+                 x.site.rubles, y.site.rubles, x.site.dollars, y.site.dollars, x.site.stopped, y.site.stopped);
         if (x.storage != y.storage) {
             int ns = x.slots > y.slots ? x.slots : y.slots;
             for (int s = 0; s < ns && s < RECORD_SLOTS; s++)

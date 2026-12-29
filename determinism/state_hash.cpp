@@ -2,8 +2,10 @@
 // See state_hash.h.
 #include "state_hash.h"
 #include "../core/profile.h"
+#include "../game/world.h"
 #include "../lockstep/wallets.h"
 #include "determinism.h"
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -25,7 +27,11 @@
 #define WORLD_CITIZENS_OFFSET 0x126A8
 
 #define BLD_INDEX_OFFSET 0x00
-#define BLD_PROGRESS_OFFSET 0x604
+#define BLD_PAY_RUB_OFFSET 0x608
+#define BLD_PAY_USD_OFFSET 0x609
+#define BLD_STAGES_OFFSET 0x610
+#define BLD_STAGE_SIZE 0x21B8
+#define BLD_STOPPED_OFFSET 0x879
 #define BLD_STORAGE_OFFSET 0x970
 #define BLD_STORAGE_SLOT_SIZE 0xE0
 #define BLD_WORKERS_OFFSET 0xBC0
@@ -158,6 +164,50 @@ static bool PositionIsPlace(const float* p)
     return true;
 }
 
+// Two new buildings can have the same progress, workers and stock even if
+// their places in the list are reversed. Compare the place and category the
+// commands use (game/world.h), and what the site itself is to do. The build
+// menu and, in Republics, the balance on screen belong to this PC.
+static bool HasStages(const BYTE* b, float progress)
+{
+    if (!(progress >= 0.0f && progress < 1.0f)) return false;
+    const uintptr_t* stages = (const uintptr_t*)(b + BLD_STAGES_OFFSET);
+    return stages[0] && stages[1] > stages[0] && (stages[1] - stages[0]) % BLD_STAGE_SIZE == 0;
+}
+
+// Use the same eligibility, rounding and boolean normalization for the hash,
+// the live desync log and the two-run probe. Caller supplies a zeroed record.
+static void ReadConstruction(const BYTE* b, int& category, ConstructionRecord& site)
+{
+    // A network site can hold a float where a building has its type pointer (site_watch).
+    uintptr_t type = *(const uintptr_t*)(b + GAME_BUILDING_TYPE_OFFSET);
+    if (!(type >> 32) && !Host_LowHeapPointer(type)) return;
+    if (type > UINTPTR_MAX - GAME_TYPE_CATEGORY_OFFSET) return;
+    int value;
+    if (!ReadProcessMemory(GetCurrentProcess(), (const void*)(type + GAME_TYPE_CATEGORY_OFFSET),
+                           &value, sizeof(value), nullptr) || value < 0) return;
+    category = value;
+    const float* pos = (const float*)(b + GAME_BUILDING_POS_OFFSET);
+    if (!PositionIsPlace(pos)) return;
+    for (int i = 0; i < 3; i++) site.dm[i] = (int)roundf(pos[i] * 10.0f);
+    site.rubles = b[BLD_PAY_RUB_OFFSET] != 0;
+    site.dollars = b[BLD_PAY_USD_OFFSET] != 0;
+    site.stopped = b[BLD_STOPPED_OFFSET] != 0;
+    site.valid = true;
+}
+
+static void MixConstruction(unsigned long long& h, const BYTE* b, float progress)
+{
+    if (!HasStages(b, progress)) return;
+    int category = -1;
+    ConstructionRecord site = {};
+    ReadConstruction(b, category, site);
+    if (!site.valid) return;
+    MixInt(h, category);
+    for (int value : site.dm) MixInt(h, value);
+    MixInt(h, (site.rubles ? 1 : 0) | (site.dollars ? 2 : 0) | (site.stopped ? 4 : 0));
+}
+
 bool StateHash_Compute(StateSummary* out)
 {
     memset(out, 0, sizeof(*out));
@@ -189,7 +239,9 @@ bool StateHash_Compute(StateSummary* out)
             BYTE* b = bl[i];
             if (!b) { MixInt(out->hashBuildings, -1); continue; }
             MixInt(out->hashBuildings, *(int*)(b + BLD_INDEX_OFFSET));
-            MixFloat(out->hashBuildings, *(float*)(b + BLD_PROGRESS_OFFSET));
+            float progress = *(float*)(b + GAME_BUILDING_PROGRESS_OFFSET);
+            MixFloat(out->hashBuildings, progress);
+            MixConstruction(out->hashBuildings, b, progress);
             float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
             MixFloat(out->hashBuildings, produced);
             out->productionTotal += produced;
@@ -507,14 +559,18 @@ static bool FillBuildings(BuildingRecord* out, long long n)
             BYTE* b = bl[i];
             if (!b) { r.index = -1; r.category = -2; continue; }
             r.index = *(int*)(b + BLD_INDEX_OFFSET);
-            BYTE* type = *(BYTE**)(b + BLD_TYPE_OFFSET);
-            r.category = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
             memcpy(r.pos, b + BLD_POS_OFFSET, 12);
-            r.progress = *(float*)(b + BLD_PROGRESS_OFFSET);
+            r.progress = *(float*)(b + GAME_BUILDING_PROGRESS_OFFSET);
+            r.category = -1;
+            if (HasStages(b, r.progress)) {
+                ReadConstruction(b, r.category, r.site);
+            } else {
+                BYTE* type = *(BYTE**)(b + BLD_TYPE_OFFSET);
+                if (type) r.category = *(int*)(type + TYPE_CATEGORY_OFFSET);
+            }
             r.produced = *(float*)(b + BLD_PRODUCED_OFFSET);
             r.workers = (int)Count(b + BLD_WORKERS_OFFSET, 8);
             unsigned long long h = 0xcbf29ce484222325ull;
-            double unused = 0;
             BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
             long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
             if (ns > 64) ns = 64;
@@ -686,8 +742,8 @@ static long long ResourceSize(bool recipe)
         for (long long i = 0; i < nb; i++) {
             BYTE* b = bl[i];
             if (!b) continue;
-            const int offset = recipe ? 0x610 : BLD_STORAGE_OFFSET;
-            const int stride = recipe ? 0x21B8 : BLD_STORAGE_SLOT_SIZE;
+            const int offset = recipe ? BLD_STAGES_OFFSET : BLD_STORAGE_OFFSET;
+            const int stride = recipe ? BLD_STAGE_SIZE : BLD_STORAGE_SLOT_SIZE;
             BYTE* slots = nullptr;
             long long ns = 0;
             if (!RecordVector(b + offset, stride, recipe ? 16 : RECORD_SLOTS, &slots, &ns)) return -1;
@@ -714,8 +770,8 @@ static bool FillResources(StorageRecord* out, size_t size, bool recipe)
         for (long long i = 0; i < nb; i++) {
             BYTE* b = bl[i];
             if (!b) continue;
-            const int offset = recipe ? 0x610 : BLD_STORAGE_OFFSET;
-            const int stride = recipe ? 0x21B8 : BLD_STORAGE_SLOT_SIZE;
+            const int offset = recipe ? BLD_STAGES_OFFSET : BLD_STORAGE_OFFSET;
+            const int stride = recipe ? BLD_STAGE_SIZE : BLD_STORAGE_SLOT_SIZE;
             BYTE* slots = nullptr;
             long long ns = 0;
             if (!RecordVector(b + offset, stride, recipe ? 16 : RECORD_SLOTS, &slots, &ns)) return false;

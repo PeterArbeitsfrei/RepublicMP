@@ -75,6 +75,11 @@ void StateHash_WatchReset();
 // Per-object detail for the probe: what the subsystem hashes cover, one
 // record per list entry, so two runs can name the first objects that differ.
 #define RECORD_SLOTS 64
+struct ConstructionRecord {
+    int dm[3]; // +0x350 in decimetres, distinct from the legacy +0x3a0 below
+    bool valid, rubles, dollars, stopped;
+    bool operator==(const ConstructionRecord&) const = default;
+};
 struct BuildingRecord {
     int index;              // +0x00
     int category;           // type +0x360 (-1: no type)
@@ -82,6 +87,7 @@ struct BuildingRecord {
     float progress;         // +0x604
     float produced;         // +0xde4
     int workers;            // +0xbc0 count
+    ConstructionRecord site; // zero when the hash skips construction
     unsigned long long storage; // hash of the storage slots
     int slots;              // storage slots (+0x970), up to RECORD_SLOTS described below
     int slotEntries[RECORD_SLOTS];
