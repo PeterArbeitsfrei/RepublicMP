@@ -297,6 +297,7 @@
     <ClInclude Include="lockstep\route_tools.h" />
     <ClInclude Include="lockstep\world_refs.h" />
     <ClInclude Include="lockstep\game_calls.h" />
+    <ClInclude Include="lockstep\definition_ref.h" />
     <ClInclude Include="lockstep\line_accept.h" />
     <ClInclude Include="lockstep\vehicle_switches.h" />
     <ClInclude Include="lockstep\building_switches.h" />

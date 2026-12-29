@@ -23,6 +23,10 @@
 // them in run 1 (the player builds while it runs) and makes them again in
 // run 2 after the same ticks, with no input; both runs must stay identical.
 #pragma once
+#include <stddef.h>
+
+// LS_MAX_PAYLOAD includes LsCommandHead. Checked against both in lockstep_net.cpp.
+inline constexpr size_t kMaxCommandBytes = (1u << 20) - 16;
 
 #include "host.h"
 

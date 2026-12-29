@@ -4,6 +4,8 @@
 #include "game_calls.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "definition_ref.h"
+#include <optional>
 #include "line_accept.h"
 #include "junction_accept.h"
 #include "rename.h"
@@ -19,10 +21,6 @@
 #define DELETE_CLEANUP 0x4962C0
 #define DRAG_RVA 0x996B98        // the depot window's dragged vehicle (interface state)
 #define MAX_ARGS 7
-#define RESOURCES 0xC2B0         // resource definitions (0x340 each)
-#define RESOURCE_STRIDE 0x340
-#define TYPES 0x12840            // vehicle types (0x9f08 each)
-#define TYPE_STRIDE 0x9F08
 #define CITY_LIST 0x10348        // cities and areas (pointers; a city's position at +4)
 #define CITY_POSITION 4
 #define MAX_CITIES 4096
@@ -46,7 +44,7 @@
 // building plus +f18, +f30, +f48 or +f60), S a window slider the routine reads
 // itself (the double at +0x10 of the object world+worldPointer points to; the
 // last letter: the routine gets nothing for it, the double travels in two words),
-// T a resource or vehicle type definition (by its table index) or null, P the
+// T a resource by index, vehicle type by name, or null, P the
 // address of a local holding a vehicle and C of one holding a city or area (each
 // PC passes the address of its own; by SoylentGreed), Z a waste slot of the
 // building in the argument before it (its place in +970 and its container type).
@@ -357,7 +355,19 @@ struct GameCallMsg {
     RouteRef refs[MAX_ARGS];
     unsigned values[MAX_ARGS];    // b / I arguments
 };
+
+// Only the auto-replacement calls MTx and MTT carry definition arguments.
+// Keep all other calls at their original size.
+struct ReplacementMsg {
+    GameCallMsg call;
+    char name[2][64];
+};
 #pragma pack(pop)
+
+static size_t MessageSize(const GameCallSite& s)
+{
+    return s.schema[0] == 'M' && s.schema[1] == 'T' ? sizeof(ReplacementMsg) : sizeof(GameCallMsg);
+}
 
 static bool g_siteOn[SITE_COUNT];
 
@@ -408,28 +418,6 @@ static bool ObjectRef(U64 object, unsigned char& kind, RouteRef& r)
     else if (Ref_Line(object, r)) kind = OBJ_LINE;
     else return false;
     return true;
-}
-
-// A definition as its table index: resources (world +c2b0) or vehicle types (world +12840).
-static unsigned char DefinitionRef(U64 p, unsigned& index)
-{
-    const unsigned tables[2] = { RESOURCES, TYPES }, strides[2] = { RESOURCE_STRIDE, TYPE_STRIDE };
-    for (int k = 0; k < 2; k++) {
-        U64 begin = Q((U64)World() + tables[k]), end = Q((U64)World() + tables[k] + 8);
-        if (begin && end > begin && p >= begin && p < end && (p - begin) % strides[k] == 0) {
-            index = (unsigned)((p - begin) / strides[k]);
-            return (unsigned char)(k ? OBJ_TYPE : OBJ_RESOURCE);
-        }
-    }
-    return OBJ_NONE;
-}
-
-static U64 DefinitionAt(unsigned char kind, unsigned index)
-{
-    unsigned table = kind == OBJ_RESOURCE ? RESOURCES : TYPES, stride = kind == OBJ_RESOURCE ? RESOURCE_STRIDE : TYPE_STRIDE;
-    U64 begin = Q((U64)World() + table), end = Q((U64)World() + table + 8);
-    if (!begin || end < begin || index >= (end - begin) / stride) return 0;
-    return begin + (U64)index * stride;
 }
 
 // A city or area: its index in world +10348 and a check of its position.
@@ -498,11 +486,13 @@ static U64 ObjectAt(unsigned char kind, const RouteRef& r)
 }
 
 // The arguments as identities; nullptr, or why they cannot travel.
-static const char* Capture(unsigned index, const U64* a, GameCallMsg& m)
+static const char* Capture(unsigned index, const U64* a, ReplacementMsg& packet)
 {
+    GameCallMsg& m = packet.call;
+    std::optional<DefinitionRefs> defs;
     const GameCallSite& s = kSites[index];
     U64 world = (U64)World();
-    memset(&m, 0, sizeof(m));
+    memset(&packet, 0, MessageSize(s));
     m.index = index;
     m.target = s.target;
     for (int j = 0; j < MAX_ARGS; j++) m.refs[j] = kNoRef;
@@ -515,7 +505,11 @@ static const char* Capture(unsigned index, const U64* a, GameCallMsg& m)
             break;
         case 'T':
             if (!a[j]) break;
-            if (!(m.kinds[j] = DefinitionRef(a[j], m.values[j]))) return "an argument is not a resource or vehicle type";
+            if (j < 1 || j > 2 || MessageSize(s) != sizeof(packet)) return "unexpected definition argument";
+            if (!defs) defs.emplace(world);
+            if (defs->ResourceIndex(a[j], m.values[j])) m.kinds[j] = OBJ_RESOURCE;
+            else if (defs->TypeName(a[j], packet.name[j - 1])) m.kinds[j] = OBJ_TYPE;
+            else return "unknown resource or ambiguous vehicle type";
             break;
         case 'P':
             // The caller's local: its vehicle is read now (the local is gone at the boundary).
@@ -585,8 +579,10 @@ static const char* Capture(unsigned index, const U64* a, GameCallMsg& m)
 }
 
 // held: this PC's objects for the P and C arguments (their addresses are passed).
-static const char* Rebuild(const GameCallMsg& m, U64* a, U64* held)
+static const char* Rebuild(const ReplacementMsg& packet, U64* a, U64* held)
 {
+    const GameCallMsg& m = packet.call;
+    std::optional<DefinitionRefs> defs;
     const GameCallSite& s = kSites[m.index];
     U64 world = (U64)World();
     bool global = s.special == CALL_RULE_EFFECT; // a rule's effect reaches every player's objects
@@ -601,8 +597,11 @@ static const char* Rebuild(const GameCallMsg& m, U64* a, U64* held)
             break;
         case 'T':
             if (m.kinds[j] == OBJ_NONE) break;
-            if ((m.kinds[j] != OBJ_RESOURCE && m.kinds[j] != OBJ_TYPE) || !(a[j] = DefinitionAt(m.kinds[j], m.values[j])))
-                return "a definition is not here";
+            if (j < 1 || j > 2 || MessageSize(s) != sizeof(packet)) return "unexpected definition argument";
+            if (!defs) defs.emplace(world);
+            if (m.kinds[j] == OBJ_RESOURCE) a[j] = defs->ResourceAt(m.values[j]);
+            else if (m.kinds[j] == OBJ_TYPE) a[j] = defs->TypeAt(packet.name[j - 1]);
+            if (!a[j]) return "a definition is absent or ambiguous";
             break;
         case 'P':
             if (m.kinds[j] != OBJ_VEHICLE || !(held[j] = Ref_VehicleAt(m.refs[j]))) return "the vehicle is gone";
@@ -749,11 +748,12 @@ static U64 Run(unsigned index, const U64* a)
     }
     U64 args[MAX_ARGS];
     memcpy(args, a, sizeof(args));
-    GameCallMsg m;
+    ReplacementMsg packet;
+    GameCallMsg& m = packet.call;
     const char* why = nullptr;
     __try {
         if (s.special == CALL_DRAG && !(args[0] = *(U64*)(g_exeBase + DRAG_RVA))) why = "no vehicle is dragged";
-        if (!why) why = Capture(index, args, m);
+        if (!why) why = Capture(index, args, packet);
         if (!why && s.special == CALL_WORKERS_RECOUNT) m.values[2] = *(unsigned*)(args[1] + WORKERS_PER_VEHICLE);
         if (!why && s.special == CALL_COPY_SOURCES && args[4]) {
             // vector<bool>: its words (begin at +0) and its size in bits (+18).
@@ -774,7 +774,7 @@ static U64 Run(unsigned index, const U64* a)
     if (why)
         Logf("republicmp  GAME CALL: %s not shared - %s; nothing is done", s.name, why);
     else if (s.special != CALL_REPEATING || RepeatDue(m))
-        Commands_Submit(LS_CMD_GAME_CALL, &m, sizeof(m));
+        Commands_Submit(LS_CMD_GAME_CALL, &packet, MessageSize(s));
     return s.result;
 }
 
@@ -873,14 +873,16 @@ static void RemoveStopAfter(U64 v, U64 station)
 
 bool GameCalls_ApplyCommand(const void* data, size_t size)
 {
-    if (size != sizeof(GameCallMsg)) return false;
-    GameCallMsg m;
-    memcpy(&m, data, sizeof(m));
+    if (size != sizeof(GameCallMsg) && size != sizeof(ReplacementMsg)) return false;
+    ReplacementMsg packet;
+    memcpy(&packet, data, size);
+    const GameCallMsg& m = packet.call;
     if (m.index >= SITE_COUNT || kSites[m.index].target != m.target) {
         Logf("republicmp  GAME CALL: unknown site %u - not made", m.index);
         return false;
     }
     const GameCallSite& s = kSites[m.index];
+    if (size != MessageSize(s)) return false;
     U64 a[MAX_ARGS], held[MAX_ARGS];
     const char* why = nullptr;
     U64 r = 0;
@@ -899,7 +901,7 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
         memcpy(&slider.value, &bits, 8);
     }
     __try {
-        why = Rebuild(m, a, held);
+        why = Rebuild(packet, a, held);
         if (!why && s.special != CALL_PLAIN && s.special != CALL_DELETE_LINE && s.special != CALL_DRAG &&
             s.special != CALL_REPEATING && s.special != CALL_BORDER_STOP && s.special != CALL_WORKERS_RECOUNT &&
             s.special != CALL_COPY_SOURCES && s.special != CALL_RULE_EFFECT && s.special != CALL_REMOVE_STOP)

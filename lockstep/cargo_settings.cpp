@@ -4,6 +4,7 @@
 #include "cargo_settings.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "definition_ref.h"
 #include <algorithm>
 #include <string.h>
 #include <vector>
@@ -200,37 +201,6 @@ static bool Replace(U64 at, const Half& h)
     return Natives(at, standIn);
 }
 
-// A definition pointer as a table index: resources (world +c2b0) or vehicle types (world +12840).
-static bool PtrRef(U64 p, BYTE& tag, unsigned& index)
-{
-    tag = 0;
-    index = 0;
-    if (!p) return true;
-    const unsigned tables[2] = { RESOURCES, TYPES }, strides[2] = { RESOURCE_STRIDE, TYPE_STRIDE };
-    for (int k = 0; k < 2; k++) {
-        U64 v[2] = {};
-        if (!Copy(v, World() + tables[k], 16) || !v[0] || v[1] < v[0]) continue;
-        if (p >= v[0] && p < v[1] && (p - v[0]) % strides[k] == 0) {
-            tag = (BYTE)(k + 1);
-            index = (unsigned)((p - v[0]) / strides[k]);
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool PtrAt(BYTE tag, unsigned index, U64& p)
-{
-    p = 0;
-    if (tag == 0) return index == 0;
-    if (tag > 2) return false;
-    unsigned table = tag == 1 ? RESOURCES : TYPES, stride = tag == 1 ? RESOURCE_STRIDE : TYPE_STRIDE;
-    U64 v[2] = {};
-    if (!Copy(v, World() + table, 16) || !v[0] || v[1] < v[0] || index >= (v[1] - v[0]) / stride) return false;
-    p = v[0] + (U64)index * stride;
-    return true;
-}
-
 static bool GuardedRef(int kind, U64 object, RouteRef& r)
 {
     __try {
@@ -277,9 +247,10 @@ struct Reader {
 };
 
 // The message: magic, kind, half, record, the list's length, the object, the scalars,
-// then each list (pairs and definition lists with their definitions by table index).
+// then each list (pairs and definition lists with resource indices and named models).
 static const char* Encode(int kind, const RouteRef& ref, unsigned records, unsigned record, unsigned half, const Half& h, Writer& w)
 {
+    DefinitionRefs defs((U64)World());
     w.u32(MAGIC);
     w.u8((BYTE)kind);
     w.u8((BYTE)half);
@@ -295,15 +266,11 @@ static const char* Encode(int kind, const RouteRef& ref, unsigned records, unsig
             continue;
         }
         for (size_t k = 0; k < v.size(); k += kVecElem[i]) {
-            BYTE tag;
-            unsigned index;
-            if (!PtrRef(*(const U64*)&v[k], tag, index)) return "a resource or vehicle type is unknown";
-            w.u8(tag);
-            w.u32(index);
+            if (!defs.Write(w, *(const U64*)&v[k])) return "a resource or vehicle type is unknown";
             if (kVecElem[i] == 16) w.u64(*(const U64*)&v[k + 8]);
         }
     }
-    return nullptr;
+    return w.b.size() > kMaxCommandBytes ? "the cargo settings exceed the network packet limit" : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +398,7 @@ void CargoSettings_After(bool simBusy)
 
 static const char* Decode(Reader& in, Half& h)
 {
+    DefinitionRefs defs((U64)World());
     in.raw(h.scalars, SCALAR_BYTES);
     for (int i = 0; i < VECTORS && in.ok; i++) {
         unsigned n = in.count(MAX_ELEMENTS);
@@ -441,10 +409,8 @@ static const char* Decode(Reader& in, Half& h)
             continue;
         }
         for (unsigned k = 0; k < n && in.ok; k++) {
-            BYTE tag = in.u8();
-            unsigned index = in.u32();
             U64 p = 0;
-            if (in.ok && !PtrAt(tag, index, p)) return "a resource or vehicle type is not here";
+            if (!defs.Read(in, p)) return "a resource or vehicle type is not here";
             memcpy(&v[(size_t)k * kVecElem[i]], &p, 8);
             if (kVecElem[i] == 16) {
                 U64 value = in.u64();

@@ -12,8 +12,8 @@
 // On frames with a click the halves of the vehicles and buildings shown in open
 // windows are read before and after the interface routine. A changed half is
 // put back at once (the game's half destroy 1513f0 and copy 204ef0 from a
-// stand-in in mod memory) and sent with its resources and vehicle types by
-// table index; every PC rebuilds the half the same way at the boundary, and a
+// stand-in in mod memory) and sent with resource indices and vehicle model
+// names. Every PC rebuilds the half the same way at the boundary, and a
 // vehicle on a line refreshes the line manager for it (499790).
 #pragma once
 
