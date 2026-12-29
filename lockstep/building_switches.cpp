@@ -21,7 +21,7 @@
 #define SLOT_STRIDE 0x4000   // a slot word's offset: slot * 0x4000 + region * 0x1000 + offset in the region
 #define REGION_STRIDE 0x1000
 #define MAX_SLOTS 64
-#define MAX_ENTRIES 0xFF     // per slot vector (0x10 bytes each, or 4 for the +30 words)
+#define MAX_ENTRIES 4096     // per slot vector, as in state_hash
 #define MAX_BUILDINGS 16384
 #define MAX_WORDS 60
 #define NAME_AT 0x114        // a building's name (0x40 characters): text, never heap links
@@ -34,6 +34,21 @@ static const char* const kKindText[3] = { "building", "storage slot", "world set
 // A slot's regions: 0 its own bytes, 1 the +00 entries, 2 the +18 entries, 3 the +30 words.
 static const unsigned kRegionAt[4] = { 0, 0x00, 0x18, 0x30 };
 static const unsigned kRegionEach[4] = { SLOT_BYTES, 0x10, 0x10, 4 };
+
+// The low 20 bits still name the slot, region and byte within its first 4 KiB.
+// Put the page number above all 64 slots so a later row cannot spill into the
+// next region or slot. Existing offsets and the message size stay unchanged.
+static constexpr unsigned kPageStride = MAX_SLOTS * SLOT_STRIDE;
+
+static unsigned SlotOffset(unsigned base, unsigned local)
+{
+    return base + local % REGION_STRIDE + (local / REGION_STRIDE) * kPageStride;
+}
+
+static unsigned SlotLocal(unsigned offset)
+{
+    return offset % REGION_STRIDE + (offset / kPageStride) * REGION_STRIDE;
+}
 
 // The bottom menu's world settings block (the load stores it at 430a7b..430ab0).
 struct WorldRange {
@@ -198,8 +213,8 @@ static bool LeftOut(const Range& r, unsigned offset)
         return BuildingSettings_OwnsBuildingWord((const BYTE*)r.building, offset) ||
                InRanges(kViewWords, sizeof(kViewWords) / sizeof(kViewWords[0]), offset);
     if (r.kind == KIND_SLOT)
-        return BuildingSettings_OwnsSlotWord((const BYTE*)r.building, offset / SLOT_STRIDE, (offset % SLOT_STRIDE) / REGION_STRIDE,
-                                         offset % REGION_STRIDE);
+        return BuildingSettings_OwnsSlotWord((const BYTE*)r.building, r.base / SLOT_STRIDE, (r.base % SLOT_STRIDE) / REGION_STRIDE,
+                                             SlotLocal(offset));
     return false;
 }
 
@@ -267,7 +282,7 @@ static void Compare(const Range& r, bool click)
     for (unsigned q = 0; q + 4 <= r.bytes; q += 4) {
         unsigned wa = *(const unsigned*)(old + q), wb = *(const unsigned*)(cur.data() + q);
         if (wa == wb) continue;
-        unsigned offset = r.base + q;
+        unsigned offset = r.kind == KIND_SLOT ? SlotOffset(r.base, q) : r.base + q;
         unsigned word = NoiseIndex(r, q);
         if (LeftOut(r, offset)) {
             if (click && g_leftLogged < 40) {
@@ -430,7 +445,7 @@ static U64 WordAddress(U64 building, const SwitchMsg& m, unsigned offset)
     if (m.kind == KIND_BUILDING) return offset + 4 <= BUILDING_BYTES ? building + offset : 0;
     U64 slots = 0;
     unsigned count = SlotCount(building, &slots);
-    unsigned s = offset / SLOT_STRIDE, region = (offset % SLOT_STRIDE) / REGION_STRIDE, local = offset % REGION_STRIDE;
+    unsigned s = offset % kPageStride / SLOT_STRIDE, region = (offset % SLOT_STRIDE) / REGION_STRIDE, local = SlotLocal(offset);
     if (region > 3 || count != m.shape / 0x10000 || s >= count) return 0;
     U64 at = 0;
     unsigned elems = 0;
