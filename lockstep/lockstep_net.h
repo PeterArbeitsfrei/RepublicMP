@@ -67,6 +67,8 @@ bool LockstepNet_IsConnected();
 // Commands/ticks wait until the host has finished accepting its roster.
 // A player is ready after its own connection and hello have been set up.
 bool LockstepNet_CommandsReady();
+// Host, before assigning the command a sequence number or charging anyone.
+bool LockstepNet_PurchaseAllowed(const void* data, size_t size);
 bool LockstepNet_IsHost();
 // Host: money that differs by under 1 ruble or dollar is not a desync. Off unless
 // the host turns it on, because it can hide a real money drift. Remembered.
