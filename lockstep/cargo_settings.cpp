@@ -24,6 +24,10 @@
 #define LINES_OFFSET 0x12800
 #define VEHICLE_LINE 0x650
 #define STOPS_LIST 0x638         // a vehicle's stop records, 0x198 each
+#define STATIONS_LIST 0x680      // parallel station pointers, see link_tools.cpp
+#define RECORD_NODE 0x190
+#define BORDER_SOVIET 0x11B00
+#define BORDER_WESTERN 0x11AF8
 #define LINKS_LIST 0xD38         // a building's links (pointers), link +10 its record
 #define LINK_RECORD 0x10
 #define RECORD_BYTES 0x198
@@ -41,7 +45,7 @@
 #define DESTROY_RVA 0x1513F0
 #define COPY_RVA 0x204EF0
 #define REFRESH_RVA 0x499790
-#define MAGIC 0x31534743
+#define MAGIC 0x32534743
 
 enum { KIND_STOP = 0, KIND_LINK = 1 };
 static const char* const kObjectText[2] = { "vehicle", "building" };
@@ -249,6 +253,49 @@ static U64 GuardedAt(int kind, const RouteRef& r)
     }
 }
 
+// A line edit can replace a station without changing the record count.
+// Keep the row number (loops can visit a station twice) and check its target.
+enum { DEST_NONE, DEST_BUILDING, DEST_SOVIET, DEST_WESTERN, DEST_SIGNAL };
+struct Destination {
+    BYTE tag = DEST_NONE;
+    RouteRef ref = kNoRef;
+};
+
+// Called only for changed rows, after HalfAt has checked the record index.
+static bool DestinationAt(int kind, U64 object, unsigned record, Destination& d)
+{
+    __try {
+        U64 target = 0;
+        if (kind == KIND_LINK) {
+            U64 link = (*(U64**)(object + LINKS_LIST))[record];
+            if (!link) return false;
+            target = *(U64*)(link + 8);
+        } else {
+            U64 begin = *(U64*)(object + STATIONS_LIST), end = *(U64*)(object + STATIONS_LIST + 8);
+            if (begin != end) {
+                if (!begin || end < begin || (end - begin) % 8 || record >= (end - begin) / 8) return false;
+                target = ((U64*)begin)[record];
+            }
+            if (!target) {
+                U64 node = *(U64*)(*(U64*)(object + STOPS_LIST) + (U64)record * RECORD_BYTES + RECORD_NODE);
+                if (!node) return true;
+                d.tag = DEST_SIGNAL;
+                return Ref_Node(node, d.ref);
+            }
+        }
+        if (!target) return true;
+        if (target == *(U64*)(World() + BORDER_SOVIET)) d.tag = DEST_SOVIET;
+        else if (target == *(U64*)(World() + BORDER_WESTERN)) d.tag = DEST_WESTERN;
+        else {
+            d.tag = DEST_BUILDING;
+            return Ref_Building(target, d.ref);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 struct Writer {
     std::vector<BYTE> b;
     void raw(const void* p, size_t n) { b.insert(b.end(), (const BYTE*)p, (const BYTE*)p + n); }
@@ -278,7 +325,8 @@ struct Reader {
 
 // The message: magic, kind, half, record, the list's length, the object, the scalars,
 // then each list (pairs and definition lists with their definitions by table index).
-static const char* Encode(int kind, const RouteRef& ref, unsigned records, unsigned record, unsigned half, const Half& h, Writer& w)
+static const char* Encode(int kind, const RouteRef& ref, unsigned records, unsigned record, unsigned half,
+                          const Destination& dest, const Half& h, Writer& w)
 {
     w.u32(MAGIC);
     w.u8((BYTE)kind);
@@ -286,6 +334,8 @@ static const char* Encode(int kind, const RouteRef& ref, unsigned records, unsig
     w.u16((unsigned short)record);
     w.u32(records);
     w.raw(&ref, sizeof(ref));
+    w.u8(dest.tag);
+    w.raw(&dest.ref, sizeof(dest.ref));
     w.raw(h.scalars, SCALAR_BYTES);
     for (int i = 0; i < VECTORS; i++) {
         const std::vector<BYTE>& v = h.vec[i];
@@ -394,9 +444,11 @@ void CargoSettings_Before(bool simBusy)
 static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const Half& now)
 {
     RouteRef ref = kNoRef;
+    Destination dest;
     Writer w;
     const char* why = !GuardedRef(s.kind, s.object, ref) ? "it is not in the world's list"
-                                                         : Encode(s.kind, ref, s.records, record, half, now, w);
+                    : !DestinationAt(s.kind, s.object, record, dest) ? "its destination cannot be identified"
+                    : Encode(s.kind, ref, s.records, record, half, dest, now, w);
     // Put back at once: the command makes the change on every PC.
     bool back = Replace(at, s.halves[(size_t)record * HALVES + half]);
     if (why || !back) {
@@ -474,6 +526,9 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
     int kind = in.u8();
     unsigned half = in.u8(), record = in.u16(), records = in.u32();
     in.raw(&ref, sizeof(ref));
+    Destination dest, here;
+    dest.tag = in.u8();
+    in.raw(&dest.ref, sizeof(dest.ref));
     if (!in.ok || kind > KIND_LINK || half >= HALVES) return false;
     const char* why = nullptr;
     Half h;
@@ -484,6 +539,9 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
         why = "it is outside the player's area";
     else if (RecordCount(kind, object) != records) why = "its records differ here";
     else if (!(at = HalfAt(kind, object, record, half))) why = "the record cannot be read";
+    else if (!DestinationAt(kind, object, record, here) || dest.tag != here.tag ||
+             dest.ref.list != here.ref.list || dest.ref.place != here.ref.place || dest.ref.check != here.ref.check)
+        why = "the destination changed";
     else if (!(why = Decode(in, h)) && !Replace(at, h)) why = "the game's half copy faulted";
     else if (!why && kind == KIND_STOP && !Refresh(object)) why = "the line refresh faulted";
     Logf("republicmp  CARGO: %s %u (%s) of %s #%d: %s", kRecordText[kind], record, half ? "unloading" : "loading", kObjectText[kind],
