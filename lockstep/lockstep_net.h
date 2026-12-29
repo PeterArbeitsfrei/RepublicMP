@@ -92,7 +92,8 @@ int LockstepNet_GetAddedDelay();
 bool LockstepNet_MayRun(unsigned long long tick);
 void LockstepNet_Grant(unsigned long long tick, int speed);
 int LockstepNet_TakePauseToggles();
-int LockstepNet_TakeSpeedRequest(); // 0 = none
+int LockstepNet_TakeSpeedRequest(); // last base speed (1/2), 0 = none
+int LockstepNet_RemoteBoost(); // highest boost still held by a connected player
 // Any thread: tells the players the world is sent again (a re-sync).
 void LockstepNet_SendResync();
 // Any thread: a keepalive (host: also the player list), and the time since
@@ -138,6 +139,7 @@ void LockstepNet_Ack(unsigned long long completed);
 bool LockstepNet_TakeResync();
 void LockstepNet_SendPauseToggle();
 void LockstepNet_SendSpeed(int speed);
+void LockstepNet_UpdateBoost(int boost); // 0 none, 1 Hyper, 2 Plaid; sent on change
 // The host's pause and speed for the buttons; false until it sent them.
 bool LockstepNet_HostState(bool* paused, int* speed);
 

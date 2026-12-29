@@ -41,7 +41,7 @@ enum LockstepMsgType {
     LS_HASH = 5,  // player -> host: LsHash
     LS_RESYNC = 6, // host -> player: the world is sent again (no payload)
     LS_PAUSE = 7, // player -> host: a pause toggle
-    LS_SPEED = 8, // player -> host: int speed
+    LS_SPEED = 8, // player -> host: int base speed (1/2) or held boost (10 + 0/1/2)
     LS_STATE = 9, // host -> player: LsState
     LS_BYE = 10,  // either way: leaving
     LS_PING = 11,  // either way: still here (LsPing; a request is answered with the same time)
@@ -85,6 +85,7 @@ struct Peer {
     char nick[PROFILE_NICK_BYTES];
     char ip[48];
     unsigned long long completed; // host: the player's ticks run (ACK)
+    int boost; // host: this player's held boost, until released or disconnected
     volatile ULONGLONG lastReceived;
     volatile ULONGLONG rttMs;
     volatile bool rttKnown;
@@ -284,6 +285,7 @@ static bool g_moneyDriftLogged = false; // a money difference under the toleranc
 
 // Player side.
 static std::deque<LsGrant> g_grants;
+static int g_sentBoost = 0;
 static volatile bool g_resyncReceived = false; // set by the receive thread
 static bool g_hostStateKnown = false;
 static LsState g_hostState = { 1, 1 };
@@ -550,6 +552,7 @@ static void ResetState()
         p.nick[0] = 0;
         p.ip[0] = 0;
         p.completed = 0;
+        p.boost = 0;
         p.lastReceived = GetTickCount64();
         p.rttMs = 0;
         p.rttKnown = false;
@@ -568,6 +571,7 @@ static void ResetState()
     g_hostStateKnown = false;
     g_hostState.paused = 1;
     g_hostState.speed = 1;
+    g_sentBoost = 0;
     g_resyncReceived = false;
     EnterCriticalSection(&g_listLock);
     memset(&g_list, 0, sizeof(g_list));
@@ -931,7 +935,13 @@ static void HandleMessage(LsMessage& m)
         g_pauseToggles++;
         break;
     case LS_SPEED:
-        if (n == sizeof(int)) g_speedRequest = *(const int*)p;
+        // A single poll can contain both a speed click and a held-button change.
+        // Only the base speed is shared. Each player releases their own boost.
+        if (g_isHost && peer.connected && n == sizeof(int)) {
+            int speed = *(const int*)p;
+            if (speed == 1 || speed == 2) g_speedRequest = speed;
+            else if (speed >= 10 && speed <= 12) peer.boost = speed - 10;
+        }
         break;
     case LS_STATE:
         if (n == sizeof(LsState)) {
@@ -991,6 +1001,16 @@ int LockstepNet_TakeSpeedRequest()
     int s = g_speedRequest;
     g_speedRequest = 0;
     return s;
+}
+
+int LockstepNet_RemoteBoost()
+{
+    int boost = 0;
+    for (int i = 0; i < g_peerSlots; ++i) {
+        const Peer& peer = g_peers[i];
+        if (peer.connected && peer.boost > boost) boost = peer.boost;
+    }
+    return boost;
 }
 
 void LockstepNet_SendState(bool paused, int speed)
@@ -1187,6 +1207,15 @@ void LockstepNet_SendPauseToggle()
 void LockstepNet_SendSpeed(int speed)
 {
     Send(g_peers[0], LS_SPEED, &speed, sizeof(speed));
+}
+
+void LockstepNet_UpdateBoost(int boost)
+{
+    // Frames run before the connection is ready. A held key still needs to
+    // reach the host on the first connected frame.
+    if (!LockstepNet_CommandsReady() || boost == g_sentBoost) return;
+    int speed = 10 + boost;
+    if (Send(g_peers[0], LS_SPEED, &speed, sizeof(speed))) g_sentBoost = boost;
 }
 
 bool LockstepNet_HostState(bool* paused, int* speed)
