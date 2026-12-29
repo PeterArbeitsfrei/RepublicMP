@@ -18,7 +18,7 @@
 #define GETTER_RVA 0x491500  // 491500(line): spacing on (caches the length +25c)
 #define LINE_VEHICLES 0x240
 #define VEHICLE_SPACING 0x658
-#define MAX_VEHICLES 4096
+#define MAX_VEHICLES 1000000  // world list sanity bound, as in cargo_settings.cpp
 #define MAGIC 0x3150534C
 
 static const unsigned char kGetterEntry[16] = { 0x4c, 0x8b, 0xc1, 0x48, 0x8b, 0x89, 0x48, 0x02, 0x00, 0x00, 0x49, 0x2b, 0x88, 0x40, 0x02, 0x00 };
@@ -71,12 +71,21 @@ bool LineSpacing_ApplyCommand(const void* data, size_t size)
         } else if (!Commands_LineInArea(line)) {
             why = "the line is outside the player's area";
         } else {
-            // 7d3c9e..7d3d03 on this PC's line.
-            BYTE on = ((GetterFn)(g_exeBase + GETTER_RVA))(line);
-            now = on ? 0 : 1;
+            // Validate the whole list before changing any vehicle. Only the
+            // line identity travels, so there is no per-command fleet limit.
             U64 begin = Q(line + LINE_VEHICLES), end = Q(line + LINE_VEHICLES + 8);
-            for (U64 at = begin; at < end && vehicles < MAX_VEHICLES; at += 8, ++vehicles) *(unsigned*)(Q(at) + VEHICLE_SPACING) = (unsigned)now;
-            *(BYTE*)line = (BYTE)now;
+            if ((!begin && end) || end < begin || (end - begin) % 8 || (end - begin) / 8 > MAX_VEHICLES)
+                why = "invalid vehicle list";
+            for (U64 at = begin; !why && at < end; at += 8)
+                if (!Q(at)) why = "missing vehicle";
+            if (!why) {
+                // 7d3c9e..7d3d03 on this PC's line.
+                BYTE on = ((GetterFn)(g_exeBase + GETTER_RVA))(line);
+                now = on ? 0 : 1;
+                for (U64 at = begin; at < end; at += 8, ++vehicles)
+                    *(unsigned*)(Q(at) + VEHICLE_SPACING) = (unsigned)now;
+                *(BYTE*)line = (BYTE)now;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         why = "a fault";
