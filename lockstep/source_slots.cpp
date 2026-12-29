@@ -37,7 +37,7 @@ static int g_ready = -1;
 struct SlotEntry {
     unsigned char slot, has;
     unsigned short pad;
-    RouteRef source;
+    RouteRef source; // new supplier for an assignment, original supplier for a clear
 };
 struct SourceMsg {
     unsigned magic;
@@ -142,8 +142,8 @@ static void Take(const Slots& before, const char* where)
         SlotEntry& e = m.entries[m.count++];
         e.slot = (unsigned char)i;
         e.has = now.source[i] ? 1 : 0;
-        e.source = kNoRef;
-        if (!why && now.source[i] && !GuardedRef(now.source[i], e.source)) why = "the source is not in the world's building list";
+        const U64 supplier = e.has ? now.source[i] : before.source[i];
+        if (!why && !GuardedRef(supplier, e.source)) why = "the source is not in the world's building list";
         WriteSlot(before.building, i, before.source[i]);
     }
     if (!m.count) return;
@@ -257,8 +257,13 @@ bool SourceSlots_ApplyCommand(const void* data, size_t size)
     else if (!ReadSlots(building, now) || now.count != m.slots) why = "its slots differ here";
     U64 sources[MAX_SLOTS] = {};
     for (unsigned i = 0; i < m.count && !why; i++) {
-        if (m.entries[i].slot >= now.count) why = "a slot is outside";
-        else if (m.entries[i].has && !(sources[i] = GuardedAt(m.entries[i].source))) why = "a source building is gone";
+        const SlotEntry& e = m.entries[i];
+        // An empty slot already matches the clear. A replacement by another
+        // command invalidates the whole group before any slot is written.
+        if (e.slot >= now.count) why = "a slot is outside";
+        else if (!e.has && now.source[e.slot] && now.source[e.slot] != GuardedAt(e.source))
+            why = "the source to clear has changed";
+        else if (e.has && !(sources[i] = GuardedAt(e.source))) why = "a source building is gone";
         else if (!Commands_BuildingInArea(sources[i])) why = "a source is the other republic's (no trade yet)";
     }
     for (unsigned i = 0; i < m.count && !why; i++)
