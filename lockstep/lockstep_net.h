@@ -76,6 +76,8 @@ bool LockstepNet_GetMoneyTolerance();
 int LockstepNet_PeerCount();
 // The first state difference found (host; the players get it from the host), or "".
 const char* LockstepNet_Desync();
+// A player joined with different loaded content. Separate from state comparisons.
+const char* LockstepNet_ContentWarning();
 // Host: the last tick whose state summaries matched with every player (0 = none compared yet).
 unsigned long long LockstepNet_LastMatchedTick();
 
