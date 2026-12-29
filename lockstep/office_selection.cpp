@@ -33,6 +33,7 @@ static const RoutineEntry kRoutines[] = {
 typedef void (*PushFn)(U64 vector, const U64* value);
 
 struct State {
+    U64 object;
     int mode;
     int current; // -1: no slot in use
     unsigned selected, slots;
@@ -54,7 +55,8 @@ struct SelectionMsg {
 #pragma pack(pop)
 
 static int g_ready = -1;
-static State g_shared;           // the session's state as this PC last saw it agreed
+static State g_shared;           // last valid local edit or ordered command seen here
+static SelectionMsg g_refs;      // identities in the same order as g_shared, including holes
 static bool g_sharedValid = false;
 static unsigned g_sharedLoads = 0; // Determinism_WorldLoads() when g_shared was taken
 
@@ -84,15 +86,60 @@ static U64 Object()
     return Q((U64)(g_exeBase + WORLD_RVA) + TOOL_OBJECT_OFFSET);
 }
 
-// A vector of building pointers (false: unreadable or longer than max).
+static bool GuardedRef(U64 building, RouteRef& r)
+{
+    __try {
+        return Ref_Building(building, r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Keep the old identity too: a removal can compact the building list or
+// leave a new building at the same address before the next poll.
+static void Remember(const State& s)
+{
+    g_shared = s;
+    for (unsigned i = 0; i < s.selected; ++i)
+        if (!GuardedRef(s.selection[i], g_refs.selection[i])) g_refs.selection[i] = kNoRef;
+    for (unsigned i = 0; i < s.slots; ++i)
+        for (unsigned j = 0; j < s.slotCount[i]; ++j)
+            if (!GuardedRef(s.slot[i][j], g_refs.slot[i][j])) g_refs.slot[i][j] = kNoRef;
+}
+
+// Report oversize separately from an invalid vector. Do not copy a prefix:
+// the player edited one group, not just its first few offices.
 static bool ReadList(U64 vector, U64* out, unsigned max, unsigned* count)
 {
     U64 begin = Q(vector), end = Q(vector + 8);
     *count = 0;
     if (!begin && !end) return true;
-    if (!begin || end < begin || (end - begin) % 8 || (end - begin) / 8 > max) return false;
+    if (!begin || end < begin || (end - begin) % 8) return false;
+    if ((end - begin) / 8 > max) {
+        if (Q(vector + 16) < end) return false;
+        *count = max + 1;
+        return true;
+    }
     *count = (unsigned)((end - begin) / 8);
     memcpy(out, (const void*)begin, (size_t)*count * 8);
+    return true;
+}
+
+// The new list already holds more entries than the entire previous group.
+// Its storage is sufficient even if the window reallocated it during the edit.
+static bool RestoreList(U64 vector, U64* out, unsigned& count, const U64* old, unsigned n, const RouteRef* refs)
+{
+    U64 begin = Q(vector), end = Q(vector + 8);
+    if (!begin || end < begin || end - begin < (U64)count * 8 || Q(vector + 16) < end) return false;
+    count = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        RouteRef live;
+        if (refs[i].place >= 0 && GuardedRef(old[i], live) && live.check == refs[i].check) out[count++] = old[i];
+    }
+    if (Q(vector) != begin || Q(vector + 8) != end) return false;
+    memcpy((void*)begin, out, (size_t)count * 8);
+    *(U64*)(vector + 8) = begin + (U64)count * 8;
+    Logf("republicmp  OFFICES: oversized edit refused, restored %u office(s)", count);
     return true;
 }
 
@@ -100,7 +147,7 @@ static bool Read(State& s)
 {
     memset(&s, 0, sizeof(s));
     __try {
-        U64 obj = Object();
+        U64 obj = s.object = Object();
         if (!obj) return false;
         s.mode = *(int*)(obj + MODE_OFFSET);
         if (!ReadList(obj + SELECTED_OFFSET, s.selection, MAX_SELECTED, &s.selected)) return false;
@@ -113,6 +160,20 @@ static bool Read(State& s)
         s.current = current && current >= begin && current < end && (current - begin) % SLOT_BYTES == 0
                         ? (int)((current - begin) / SLOT_BYTES)
                         : -1;
+        // An existing save with oversized groups has no encodable baseline.
+        // Leave it alone. Only undo newly oversized lists in this same tool.
+        bool restore = g_sharedValid && obj == g_shared.object && s.slots == g_shared.slots;
+        if (s.selected > MAX_SELECTED) {
+            if (!restore) return false;
+            if (!RestoreList(obj + SELECTED_OFFSET, s.selection, s.selected, g_shared.selection, g_shared.selected,
+                             g_refs.selection)) return false;
+        }
+        for (unsigned i = 0; i < s.slots; ++i) {
+            if (s.slotCount[i] <= MAX_SLOT_OFFICES) continue;
+            if (!restore) return false;
+            if (!RestoreList(begin + (U64)i * SLOT_BYTES + SLOT_LIST_OFFSET, s.slot[i], s.slotCount[i],
+                             g_shared.slot[i], g_shared.slotCount[i], g_refs.slot[i])) return false;
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -126,15 +187,6 @@ static bool Same(const State& a, const State& b)
     for (unsigned i = 0; i < a.slots; i++)
         if (a.slotCount[i] != b.slotCount[i] || memcmp(a.slot[i], b.slot[i], (size_t)a.slotCount[i] * 8)) return false;
     return true;
-}
-
-static bool GuardedRef(U64 building, RouteRef& r)
-{
-    __try {
-        return Ref_Building(building, r);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
 }
 
 static U64 GuardedAt(const RouteRef& r)
@@ -162,16 +214,21 @@ void OfficeSelection_Poll()
         return;
     }
     static State now;
-    if (!Read(now)) return;
     unsigned loads = Determinism_WorldLoads();
-    if (!g_sharedValid || loads != g_sharedLoads) {
+    if (loads != g_sharedLoads) g_sharedValid = false;
+    if (!Read(now)) return;
+    if (!g_sharedValid) {
         // The session's start: every PC loaded the same save.
-        g_shared = now;
+        Remember(now);
         g_sharedValid = true;
         g_sharedLoads = loads;
         return;
     }
-    if (Same(now, g_shared)) return;
+    if (Same(now, g_shared)) {
+        g_shared.object = now.object;
+        return;
+    }
+    Remember(now);
     static SelectionMsg m;
     memset(&m, 0, sizeof(m));
     m.magic = MAGIC;
@@ -180,13 +237,12 @@ void OfficeSelection_Poll()
     m.slots = now.slots;
     unsigned lost = 0;
     for (unsigned i = 0; i < now.selected; i++)
-        if (GuardedRef(now.selection[i], m.selection[m.selected])) m.selected++;
+        if (g_refs.selection[i].place >= 0) m.selection[m.selected++] = g_refs.selection[i];
         else lost++;
     for (unsigned i = 0; i < now.slots; i++)
         for (unsigned k = 0; k < now.slotCount[i]; k++)
-            if (GuardedRef(now.slot[i][k], m.slot[i][m.slotCount[i]])) m.slotCount[i]++;
+            if (g_refs.slot[i][k].place >= 0) m.slot[i][m.slotCount[i]++] = g_refs.slot[i][k];
             else lost++;
-    g_shared = now;
     if (lost) Logf("republicmp  OFFICES: %u office(s) of the assign tool are not in the world's list - left out", lost);
     Commands_Submit(LS_CMD_OFFICE_SELECTION, &m, sizeof(m));
 }
@@ -198,6 +254,16 @@ static void WriteList(U64 vector, const U64* list, unsigned count)
     for (unsigned i = 0; i < count; i++) ((PushFn)(g_exeBase + PUSH_RVA))(vector, &list[i]);
 }
 
+// Compact the identities alongside the office pointers. Reuse the checks in
+// the received command instead of searching a large city for every office.
+static unsigned Resolve(U64* out, RouteRef* refs, unsigned count)
+{
+    unsigned kept = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if ((out[kept] = GuardedAt(refs[i]))) refs[kept++] = refs[i];
+    return kept;
+}
+
 bool OfficeSelection_ApplyCommand(const void* data, size_t size)
 {
     if (size != sizeof(SelectionMsg)) return false;
@@ -207,18 +273,16 @@ bool OfficeSelection_ApplyCommand(const void* data, size_t size)
     const char* why = nullptr;
     unsigned gone = 0;
     if (!Ready()) why = "a game routine differs";
-    U64 selection[MAX_SELECTED];
-    unsigned selected = 0;
-    static U64 slot[MAX_SLOTS][MAX_SLOT_OFFICES];
-    unsigned slotCount[MAX_SLOTS] = {};
-    for (unsigned i = 0; !why && i < m.selected; i++)
-        if ((selection[selected] = GuardedAt(m.selection[i]))) selected++;
-        else gone++;
+    static State applied;
+    applied.selected = why ? 0 : Resolve(applied.selection, m.selection, m.selected);
+    gone = m.selected - applied.selected;
     for (unsigned i = 0; !why && i < m.slots; i++) {
-        if (m.slotCount[i] > MAX_SLOT_OFFICES) why = "a slot is too long";
-        for (unsigned k = 0; !why && k < m.slotCount[i]; k++)
-            if ((slot[i][slotCount[i]] = GuardedAt(m.slot[i][k]))) slotCount[i]++;
-            else gone++;
+        if (m.slotCount[i] > MAX_SLOT_OFFICES) {
+            why = "a slot is too long";
+            break;
+        }
+        applied.slotCount[i] = Resolve(applied.slot[i], m.slot[i], m.slotCount[i]);
+        gone += m.slotCount[i] - applied.slotCount[i];
     }
     if (!why) {
         __try {
@@ -227,19 +291,28 @@ bool OfficeSelection_ApplyCommand(const void* data, size_t size)
             if (!obj) why = "no assign tool here";
             else if (end < begin || (end - begin) / SLOT_BYTES != m.slots) why = "its quick slots differ here";
             else {
+                applied.object = obj;
+                applied.mode = m.mode;
+                applied.slots = m.slots;
+                applied.current = m.current >= 0 && (unsigned)m.current < m.slots ? m.current : -1;
                 *(int*)(obj + MODE_OFFSET) = m.mode;
-                WriteList(obj + SELECTED_OFFSET, selection, selected);
+                WriteList(obj + SELECTED_OFFSET, applied.selection, applied.selected);
                 for (unsigned i = 0; i < m.slots; i++)
-                    WriteList(begin + (U64)i * SLOT_BYTES + SLOT_LIST_OFFSET, slot[i], slotCount[i]);
-                *(U64*)(obj + CURRENT_SLOT_OFFSET) = m.current >= 0 && (unsigned)m.current < m.slots ? begin + (U64)m.current * SLOT_BYTES : 0;
+                    WriteList(begin + (U64)i * SLOT_BYTES + SLOT_LIST_OFFSET, applied.slot[i], applied.slotCount[i]);
+                *(U64*)(obj + CURRENT_SLOT_OFFSET) = applied.current >= 0 ? begin + (U64)applied.current * SLOT_BYTES : 0;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             why = "a fault while writing";
         }
     }
     // What this PC now holds is the session's state (not a change of its own).
-    g_sharedValid = Read(g_shared);
-    Logf("republicmp  OFFICES: assign tool selection (%u office(s), mode %d, slot %d)%s: %s", selected, m.mode, m.current,
+    if (!why) {
+        g_shared = applied;
+        g_refs = m;
+        g_sharedValid = true;
+        g_sharedLoads = Determinism_WorldLoads();
+    }
+    Logf("republicmp  OFFICES: assign tool selection (%u office(s), mode %d, slot %d)%s: %s", applied.selected, m.mode, m.current,
          gone ? " - some offices are gone" : "", why ? why : "made");
     return why == nullptr;
 }
