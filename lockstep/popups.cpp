@@ -14,6 +14,9 @@
 #define VALUE_BYTES 0x18
 #define VALUE_FLOAT 0x10
 #define MAX_VALUES 64
+// Replay builds a vector with GAME_NEW. Stay below 4 KiB until the
+// callback's large-buffer alignment and deallocation path is verified.
+#define MAX_OFFICE_VALUES (4095 / VALUE_BYTES)
 #define LIST_ELEMENT 16          // a destinations list's elements (the percent writes their first float)
 #define MAGIC 0x3150504F
 
@@ -46,6 +49,7 @@ static const PopupCallback kCallbacks[] = {
       "citizens' destinations: percent" },
 };
 #define CALLBACK_COUNT (sizeof(kCallbacks) / sizeof(kCallbacks[0]))
+#define OFFICE_INDEX 4
 #define PERCENT_INDEX 6
 static const unsigned kLists[] = { 0xF18, 0xF30, 0xF48, 0xF60 };
 
@@ -56,13 +60,32 @@ struct PopupMsg {
     RouteRef building;
     unsigned list;     // ARG_LIST: the list's offset in the building
     unsigned count;    // the values' floats
-    unsigned values[MAX_VALUES];
+    unsigned values[MAX_OFFICE_VALUES];
 };
 #pragma pack(pop)
+
+// Keep the old 64 slots on the wire. Only a longer office order adds
+// positions to the end of the same command, one float per position.
+static constexpr size_t PopupBytes(unsigned count)
+{
+    return offsetof(PopupMsg, values) + sizeof(unsigned) * (count > MAX_VALUES ? count : MAX_VALUES);
+}
+static_assert(PopupBytes(MAX_VALUES) == 284);
+
+static unsigned ValueLimit(unsigned index)
+{
+    return index == OFFICE_INDEX ? MAX_OFFICE_VALUES : MAX_VALUES;
+}
 
 typedef void (*DestroyFn)(void* values);
 typedef U64 (*NewFn)(size_t bytes);
 typedef void (*CallbackFn)(U64 values, U64 argument);
+
+// A command can arrive even on a PC where the popup checks failed.
+// Bind the calls only once those checks and the hook have succeeded.
+static DestroyFn g_destroy = nullptr;
+static NewFn g_new = nullptr;
+static CallbackFn g_callbacks[CALLBACK_COUNT] = {};
 
 void Popups_Bind(const ModHost* host)
 {
@@ -73,22 +96,28 @@ static U64 Q(U64 at) { return *(U64*)at; }
 
 static int CallbackIndex(U64 callback)
 {
+    if (!callback) return -1;
     for (unsigned i = 0; i < CALLBACK_COUNT; i++)
-        if (callback == (U64)(g_exeBase + kCallbacks[i].rva)) return (int)i;
+        if (callback == (U64)g_callbacks[i]) return (int)i;
     return -1;
 }
 
-// The floats of a values vector (false: unreadable, or more than MAX_VALUES).
+static bool ValidValue(unsigned bits)
+{
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return isfinite(f) && fabsf(f) < 1.0e9f;
+}
+
+// The floats of a values vector. Never send part of an order.
 static bool ReadValues(const void* values, PopupMsg& m)
 {
     U64 begin = Q((U64)values), end = Q((U64)values + 8);
     if (!begin && !end) return true;
-    if (!begin || end < begin || (end - begin) % VALUE_BYTES || (end - begin) / VALUE_BYTES > MAX_VALUES) return false;
+    if (!begin || end < begin || (end - begin) % VALUE_BYTES || (end - begin) / VALUE_BYTES > ValueLimit(m.index)) return false;
     for (U64 at = begin; at < end; at += VALUE_BYTES) {
         unsigned bits = *(unsigned*)(at + VALUE_FLOAT);
-        float f;
-        memcpy(&f, &bits, 4);
-        if (!isfinite(f) || fabsf(f) >= 1.0e9f) return false;
+        if (!ValidValue(bits)) return false;
         m.values[m.count++] = bits;
     }
     return true;
@@ -126,9 +155,9 @@ static bool __cdecl Decide(void* values, void* argument, U64 callback)
         why = "a fault while reading it";
     }
     if (why) Logf("republicmp  POPUP: %s not shared - %s; nothing is done", c.name, why);
-    else Commands_Submit(LS_CMD_POPUP, &m, sizeof(m));
+    else Commands_Submit(LS_CMD_POPUP, &m, PopupBytes(m.count));
     __try {
-        if (values) ((DestroyFn)(g_exeBase + VALUES_DESTROY))(values);
+        if (values) g_destroy(values);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return false;
@@ -136,12 +165,19 @@ static bool __cdecl Decide(void* values, void* argument, U64 callback)
 
 bool Popups_ApplyCommand(const void* data, size_t size)
 {
-    if (size != sizeof(PopupMsg)) return false;
+    if (!data || size < PopupBytes(0) || size > sizeof(PopupMsg)) return false;
     PopupMsg m;
-    memcpy(&m, data, sizeof(m));
-    if (m.magic != MAGIC || m.index >= CALLBACK_COUNT || m.count > MAX_VALUES) return false;
+    memcpy(&m, data, size);
+    if (m.magic != MAGIC || m.index >= CALLBACK_COUNT || m.count > ValueLimit(m.index) || size != PopupBytes(m.count))
+        return false;
     const PopupCallback& c = kCallbacks[m.index];
-    if (!c.values && m.count) return false;
+    if (!g_callbacks[m.index] || !g_new) {
+        Logf("republicmp  POPUP: %s: the popup hook is unavailable", c.name);
+        return false;
+    }
+    if (m.building.list || m.building.place < 0 || (!c.values && m.count)) return false;
+    for (unsigned k = 0; k < m.count; k++)
+        if (!ValidValue(m.values[k])) return false;
     bool listOk = c.arg == ARG_BUILDING ? m.list == 0 : false;
     for (unsigned o : kLists) listOk |= c.arg == ARG_LIST && m.list == o;
     if (!listOk) return false;
@@ -164,7 +200,7 @@ bool Popups_ApplyCommand(const void* data, size_t size)
                 U64 vec[3] = {};
                 if (m.count) {
                     size_t bytes = (size_t)m.count * VALUE_BYTES;
-                    U64 b = ((NewFn)(g_exeBase + GAME_NEW))(bytes);
+                    U64 b = g_new(bytes);
                     if (!b) why = "no memory for the values";
                     else {
                         memset((void*)b, 0, bytes);
@@ -173,7 +209,7 @@ bool Popups_ApplyCommand(const void* data, size_t size)
                         vec[1] = vec[2] = b + bytes;
                     }
                 }
-                if (!why) ((CallbackFn)(g_exeBase + c.rva))((U64)vec, argument);
+                if (!why) g_callbacks[m.index]((U64)vec, argument);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -244,5 +280,8 @@ bool Popups_Install()
     memcpy(site, code, sizeof(code));
     VirtualProtect(site, sizeof(code), old, &old);
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(code));
+    g_destroy = (DestroyFn)(g_exeBase + VALUES_DESTROY);
+    g_new = (NewFn)(g_exeBase + GAME_NEW);
+    for (unsigned i = 0; i < CALLBACK_COUNT; i++) g_callbacks[i] = (CallbackFn)(g_exeBase + kCallbacks[i].rva);
     return true;
 }
