@@ -9,8 +9,9 @@
 //
 // The press clear jumps to a relay that clears it as the game does and tests
 // the hover; in a session's interface frame the press becomes a command (the
-// factory, the entry's place, its type and variant) and the erase is skipped;
-// every PC erases the same entry at the boundary.
+// factory, queue length, entry's place, type name and variant) and the erase
+// is skipped. The local vehicle catalogue can have a different order on each
+// PC. The queue length guards against a second click erasing a shifted order.
 #pragma once
 
 #include "host.h"
