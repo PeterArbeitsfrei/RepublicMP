@@ -15,6 +15,8 @@ static BuildMode g_kept = {};          // this player's, while the world holds a
 static int g_use = USE_VIEW;
 static bool g_ready = false;
 static unsigned g_load = 0, g_keptLoad = 0;
+// Lock only the swap and the UI snapshot, never the tick or command itself.
+static SRWLOCK g_modeLock = SRWLOCK_INIT;
 
 void BuildModes_Bind(const ModHost* host)
 {
@@ -34,7 +36,9 @@ static bool Ensure()
         for (BuildMode& m : g_modes) m = g_own;
         g_load = load;
         g_ready = true;
+        AcquireSRWLockExclusive(&g_modeLock);
         g_use = USE_VIEW;
+        ReleaseSRWLockExclusive(&g_modeLock);
         char text[96];
         Logf("republicmp  BUILD MODE: every player starts with: %s", BuildMode_Describe(g_own, text, sizeof(text)));
     }
@@ -43,17 +47,30 @@ static bool Ensure()
 
 static void Enter(int use, const BuildMode& mode)
 {
+    AcquireSRWLockExclusive(&g_modeLock);
     g_kept = BuildMode_Read();
     g_keptLoad = g_load;
     BuildMode_Write(mode);
     g_use = use;
+    ReleaseSRWLockExclusive(&g_modeLock);
 }
 
 // A load under way took the world over: nothing of this player's goes back into it.
 static void Leave()
 {
+    AcquireSRWLockExclusive(&g_modeLock);
     if (g_keptLoad == Determinism_WorldLoads()) BuildMode_Write(g_kept);
     g_use = USE_VIEW;
+    ReleaseSRWLockExclusive(&g_modeLock);
+}
+
+bool BuildModes_ReadUi(BuildMode& mode)
+{
+    AcquireSRWLockShared(&g_modeLock);
+    bool valid = g_use == USE_VIEW || g_keptLoad == Determinism_WorldLoads();
+    if (valid) mode = g_use == USE_VIEW ? BuildMode_Read() : g_kept;
+    ReleaseSRWLockShared(&g_modeLock);
+    return valid;
 }
 
 void BuildModes_Collect()
