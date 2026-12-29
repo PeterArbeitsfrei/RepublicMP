@@ -16,7 +16,7 @@
 // What becomes a command (in a session): every OUTERMOST call made by local
 // play - not the recursive ones, not calls inside a building placement (every
 // PC's placement makes those itself), not calls made while a command is being
-// made. The building is identified by position (obj+0x350) and type category
+// made. The building is identified by id (obj+0), position (obj+0x350) and type category
 // (*(obj+0x318)+0x360); every PC demolishes its own building there with the
 // same flags (world/buildings, BUILDING_DEMOLISH).
 #pragma once

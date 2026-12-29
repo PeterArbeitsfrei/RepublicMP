@@ -9,7 +9,7 @@
 // Every PC calls the same function with them, so each engine redoes
 // snapping, auto-connections, access roads and helper objects itself.
 //
-// Demolition: the building is found by position (obj+0x350) and type
+// Demolition: the building is found by id, position (obj+0x350) and type
 // category (type+0x360) and the engine's demolish function FUN_140168730 runs
 // with the clicking PC's arguments (world/demolish_hook).
 #pragma once
@@ -27,10 +27,13 @@ struct BuildingMsg {
     char typeName[64];          // building type, e.g. "residental_brick_1"
     float cursorX, cursorY, cursorZ; // placement cursor of the creating call
     float cursorRot;            // placement yaw input (radians)
-    unsigned long long param5;  // the creating call's param_5
+    union {
+        unsigned long long param5;     // PLACE: the creating call's param_5
+        unsigned long long demolishId; // DEMOLISH: building id + 1, zero means missing
+    };
     int mirrored;               // building mirrored (world+0x11db1)
     // DEMOLISH only
-    int demolishCategory;       // *(obj+0x318)+0x360, -1 = unknown
+    int demolishCategory;       // *(obj+0x318)+0x360, -1 = no type
     unsigned long long demolishArgs[5]; // FUN_140168730's p3..p7, raw
     // PLACE: the clicking PC's pick modes, world +f600 (bit 0) and +f698 (bit 1) -
     // two of the player's own switches the network pick 3c4850 reads when the access road is laid;

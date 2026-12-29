@@ -241,31 +241,33 @@ static void DescribeNewObjects(float x, float z, char* out, size_t outSize)
     }
 }
 
-// The local building at `pos` (0.5 m in x/z, 1 m in y) with this type
-// category (-1 = any), nearest first; 0 if none.
-static __int64 FindBuildingAt(float x, float y, float z, int category)
+// A held frame may queue two demolitions before either runs. Never retarget
+// the second to a neighbouring site or a replacement at the same position.
+// Use the id checked by Ref_BuildingAt, independently of vector order.
+static bool FindDemolitionTarget(const BuildingMsg& m, __int64& found)
 {
-    __int64 found = 0;
-    float bestD = 1e30f;
+    found = 0;
+    if (m.kind != BUILDING_DEMOLISH || !m.demolishId || m.demolishId > 0x100000000ull ||
+        !isfinite(m.x) || !isfinite(m.y) || !isfinite(m.z)) return false;
     __try {
         __int64* it = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_BEGIN_RVA);
         __int64* end = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_END_RVA);
+        if ((!it && end) || end < it) return false;
         for (; it && it < end; ++it) {
             __int64 b = *it;
-            if (!b) continue;
+            if (!b || *(unsigned*)b != (unsigned)(m.demolishId - 1)) continue;
             const float* p = (const float*)(b + OBJ_POS_OFFSET);
-            float dx = p[0] - x, dz = p[2] - z;
-            if (fabsf(dx) >= 0.5f || fabsf(dz) >= 0.5f || fabsf(p[1] - y) >= 1.0f) continue;
+            if (!(fabsf(p[0] - m.x) < 0.5f && fabsf(p[1] - m.y) < 1.0f && fabsf(p[2] - m.z) < 0.5f)) continue;
             __int64 type = *(__int64*)(b + OBJ_TYPE_OFFSET);
             int cat = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
-            if (category >= 0 && cat != category) continue;
-            float d = dx * dx + dz * dz;
-            if (d < bestD) { bestD = d; found = b; }
+            if (cat != m.demolishCategory) continue;
+            if (found && found != b) return false;
+            found = b;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        found = 0;
+        return false;
     }
-    return found;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -624,18 +626,21 @@ bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
 // Demolition
 // ---------------------------------------------------------------------------
 
-// Demolishes the local building at the clicking PC's position. Returns false
-// only if the engine call threw; a building that is not there (already gone)
-// counts as done.
+// An already removed building counts as done. A failed lookup does not.
 bool Buildings_ApplyDemolishCommand(const BuildingMsg& msg)
 {
-    __int64 found = FindBuildingAt(msg.x, msg.y, msg.z, msg.demolishCategory);
+    __int64 found = 0;
+    if (!FindDemolitionTarget(msg, found)) {
+        Logf("republicmp  BUILDINGS: invalid, unreadable or ambiguous demolition target - skipped");
+        return false;
+    }
     if (!found) {
         Logf("republicmp  BUILDINGS: demolish at (%.2f,%.2f,%.2f) category=%d - no such building here (already gone), skipped",
              msg.x, msg.y, msg.z, msg.demolishCategory);
         return true;
     }
 
+    if (!Commands_BuildingInArea(found)) return false;
     InterlockedIncrement(&g_applyingRemote);
     bool ok = DemolishHook_CallOriginal(GetPlacementManagerThisPtr(), found, msg.demolishArgs);
     InterlockedDecrement(&g_applyingRemote);
