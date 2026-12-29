@@ -171,9 +171,10 @@ static int CopyBuildings(BYTE** out, int max)
     }
 }
 
-static bool ReadIdentity(BYTE* b, int* category, float pos[3])
+static bool ReadIdentity(BYTE* b, int* category, float pos[3], unsigned* id = nullptr)
 {
     __try {
+        if (id) *id = *(unsigned*)b;
         *category = CategoryOf(b);
         memcpy(pos, b + BLD_POS_OFFSET, 12);
         return true;
@@ -182,13 +183,12 @@ static bool ReadIdentity(BYTE* b, int* category, float pos[3])
     }
 }
 
-// The local building at pos with this category (0.5 m in x/z, 1 m in y), nearest first.
-// An entry that cannot be read is skipped, not the whole search. Without one,
-// *nearest gets the nearest of that category at any distance (for the log).
-static BYTE* FindBuilding(const float pos[3], int category, float nearest[3] = nullptr)
+// A demolition can precede this edit in the same batch. Use the ID from
+// Ref_Building and keep the position and category checks. The index can
+// shift as other sites disappear. Two distinct matches are ambiguous.
+static BYTE* FindBuilding(const BuildingSettingMsg& w)
 {
     BYTE* found = nullptr;
-    float best = 1e30f, bestAny = 1e30f;
     BYTE** it = nullptr;
     BYTE** end = nullptr;
     __try {
@@ -200,16 +200,12 @@ static BYTE* FindBuilding(const float pos[3], int category, float nearest[3] = n
     for (; it && it < end; ++it) {
         __try {
             BYTE* b = *it;
-            if (!b || CategoryOf(b) != category) continue;
+            if (!b || *(unsigned*)b != w.buildingId || CategoryOf(b) != w.category) continue;
             const float* p = (const float*)(b + BLD_POS_OFFSET);
-            float dx = p[0] - pos[0], dz = p[2] - pos[2];
-            float d = dx * dx + dz * dz;
-            if (nearest && d < bestAny) {
-                bestAny = d;
-                memcpy(nearest, p, 12);
-            }
-            if (fabsf(dx) >= 0.5f || fabsf(dz) >= 0.5f || fabsf(p[1] - pos[1]) >= 1.0f) continue;
-            if (d < best) { best = d; found = b; }
+            if (!(fabsf(p[0] - w.pos[0]) < 0.5f && fabsf(p[2] - w.pos[2]) < 0.5f &&
+                  fabsf(p[1] - w.pos[1]) < 1.0f)) continue;
+            if (found && found != b) return nullptr;
+            found = b;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -295,6 +291,7 @@ static bool ClickedRecently(ULONGLONG now)
 
 struct LsBuilding {
     BYTE* b;
+    unsigned id;
     int category;
     float pos[3];
     unsigned long long values[sizeof(kFields) / sizeof(kFields[0])];
@@ -325,7 +322,10 @@ static void ReadLsBuilding(BYTE* b, LsBuilding& s)
     s.b = b;
     s.hasMask = 0;
     s.slots = 0;
-    if (!ReadIdentity(b, &s.category, s.pos)) return;
+    if (!ReadIdentity(b, &s.category, s.pos, &s.id)) {
+        s.b = nullptr;
+        return;
+    }
     for (int f = 0; f < kFieldCount; f++)
         if (FieldApplies(kFields[f], s.category) && ReadField(b, kFields[f], &s.values[f])) s.hasMask |= 1u << f;
     if (!ReadConstruction(b, &s.pay, &s.stopped)) { s.pay = 0; s.stopped = 0; }
@@ -386,6 +386,7 @@ static void SubmitSetting(const LsBuilding& s, int field, unsigned long long val
 {
     BuildingSettingMsg w = {};
     w.field = field;
+    w.buildingId = s.id;
     w.category = s.category;
     memcpy(w.pos, s.pos, sizeof(w.pos));
     w.value = value;
@@ -415,10 +416,12 @@ void BuildingSettings_LockstepDetect()
     for (const LsBuilding& old : g_lsBuildings) {
         if (!old.b || !std::binary_search(g_lsLive.begin(), g_lsLive.begin() + live, old.b)) continue;
         BYTE* b = old.b;
+        unsigned id;
         int category;
         float pos[3];
         // Gone or replaced since the baseline (a command may have demolished it).
-        if (!ReadIdentity(b, &category, pos) || category != old.category || memcmp(pos, old.pos, sizeof(pos)) != 0) continue;
+        if (!ReadIdentity(b, &category, pos, &id) || id != old.id || category != old.category ||
+            memcmp(pos, old.pos, sizeof(pos)) != 0) continue;
         for (int f = 0; f < kFieldCount; f++) {
             if (!(old.hasMask & (1u << f))) continue;
             unsigned long long v;
@@ -483,16 +486,10 @@ static bool Apply(const BuildingSettingMsg& w);
 bool BuildingSettings_ApplyCommand(const BuildingSettingMsg& w)
 {
     if (w.field == SETTINGS_FIELD_PAY || w.field == SETTINGS_FIELD_STOP) {
-        float nearest[3] = { 0, 0, 0 };
-        BYTE* b = FindBuilding(w.pos, w.category, nearest);
+        BYTE* b = FindBuilding(w);
         bool ok = b && ApplyConstruction(b, w.field, w.value);
-        Logf("republicmp  SETTINGS: %s = %llu at (%.1f,%.1f) %s", w.field == SETTINGS_FIELD_PAY ? "pay rubles/dollars" : "stopped",
-             w.value, w.pos[0], w.pos[2], ok ? "applied" : "NOT applied");
-        if (!b && (nearest[0] || nearest[1] || nearest[2]))
-            Logf("republicmp  SETTINGS:   no building of category 0x%X at (%.2f,%.2f,%.2f) - the nearest is at (%.2f,%.2f,%.2f)",
-                 w.category, w.pos[0], w.pos[1], w.pos[2], nearest[0], nearest[1], nearest[2]);
-        else if (!b)
-            Logf("republicmp  SETTINGS:   no building of category 0x%X at all", w.category);
+        Logf("republicmp  SETTINGS: %s = %llu for #%u at (%.1f,%.1f) %s", w.field == SETTINGS_FIELD_PAY ? "pay rubles/dollars" : "stopped",
+             w.value, w.buildingId, w.pos[0], w.pos[2], ok ? "applied" : "NOT applied");
         return ok;
     }
     return Apply(w);
@@ -500,7 +497,7 @@ bool BuildingSettings_ApplyCommand(const BuildingSettingMsg& w)
 
 static bool Apply(const BuildingSettingMsg& w)
 {
-    BYTE* b = FindBuilding(w.pos, w.category);
+    BYTE* b = FindBuilding(w);
     if (!b) return false;
     if (w.field == SETTINGS_FIELD_SLOT) {
         if (w.slot < 0 || w.slot >= MAX_SLOTS || w.count < 0 || w.count > SETTINGS_MAX_SLOT_ENTRIES) return true;
