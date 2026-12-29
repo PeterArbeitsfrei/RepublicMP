@@ -445,11 +445,13 @@ void Networks_ReadFootpathLinks(__int64 manager, int category, NetSegment& seg)
     }
 }
 
-// The local road edge / node of a link, 0 if not here. Caller wraps in __try.
-static __int64 FindLinkEdge(const NetRoadLink& l)
+// A road can have been split by a command made earlier in the same tick.
+// Require a unique match: taking the first of two nearby crossings would
+// make the result depend on the order of the local road list.
+static __int64 FindLinkEdge(__int64 roads, const NetRoadLink& l)
 {
-    __int64 roads = RoadNetwork();
-    if (!roads || !l.hasEdge) return 0;
+    if (!roads || l.pointIndex < 0 || l.pointIndex >= l.edgePoints) return 0;
+    __int64 match = 0;
     __int64* it = *(__int64**)(roads + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(roads + MGR_SEGMENTS_END_OFFSET);
     for (; it && it < end; ++it) {
@@ -458,44 +460,66 @@ static __int64 FindLinkEdge(const NetRoadLink& l)
         __int64 n0 = *(__int64*)(e + SEG_NODE0_OFFSET);
         __int64 n1 = *(__int64*)(e + SEG_NODE1_OFFSET);
         if (!n0 || !n1 || !NodeNear(n0, l.edgeA) || !NodeNear(n1, l.edgeB)) continue;
-        int count = (int)((*(__int64*)(e + SEG_POINTS_END_OFFSET) - *(__int64*)(e + SEG_POINTS_BEGIN_OFFSET)) / 0x18);
-        if (count == l.edgePoints) return e;
+        uintptr_t first = *(uintptr_t*)(e + SEG_POINTS_BEGIN_OFFSET);
+        uintptr_t last = *(uintptr_t*)(e + SEG_POINTS_END_OFFSET);
+        if (!first || last < first || last - first != l.edgePoints * sizeof(NetPoint)) continue;
+        if (match && match != e) return 0;
+        match = e;
     }
-    return 0;
+    return match;
 }
 
-static __int64 FindLinkNode(const NetRoadLink& l)
+static __int64 FindLinkNode(__int64 roads, const NetRoadLink& l)
 {
-    __int64 roads = RoadNetwork();
-    if (!roads || !l.hasNode) return 0;
+    if (!roads) return 0;
+    __int64 match = 0;
     __int64* it = *(__int64**)(roads + NET_NODES_OFFSET);
     __int64* end = *(__int64**)(roads + NET_NODES_OFFSET + 8);
-    for (; it && it < end; ++it)
-        if (*it && NodeNear(*it, l.node)) return *it;
-    return 0;
+    for (; it && it < end; ++it) {
+        if (!*it || !NodeNear(*it, l.node)) continue;
+        if (match && match != *it) return 0;
+        match = *it;
+    }
+    return match;
 }
 
-// Puts a link into the hover globals (what the footpath tool reads); false
-// if a part of it is not here (that part stays 0 - the end only touches).
-static bool SetRoadHover(const NetRoadLink& l, const char* which)
+struct RoadHover {
+    __int64 edge, node;
+    int pointIndex;
+};
+
+// Resolve both ends before starting the drag. A free end is legitimate,
+// but losing even one requested part would silently drop the crossing.
+static bool ResolveRoadLink(const NetRoadLink& l, const char* which, RoadHover& hover)
 {
+    hover = {};
     if (!l.hasEdge && !l.hasNode) return true;
-    __int64 edge = 0, node = 0;
     __try {
-        edge = FindLinkEdge(l);
-        node = FindLinkNode(l);
-        if (edge && (l.pointIndex < 0 || l.pointIndex >= l.edgePoints)) edge = 0;
-        *(long long*)((uintptr_t)g_exe + HOVER_ROAD_EDGE_RVA) = edge;
-        *(int*)((uintptr_t)g_exe + HOVER_ROAD_POINT_RVA) = edge ? l.pointIndex : 0;
-        *(long long*)((uintptr_t)g_exe + HOVER_ROAD_NODE_RVA) = node;
+        __int64 roads = RoadNetwork();
+        __int64 edge = l.hasEdge ? FindLinkEdge(roads, l) : 0;
+        __int64 node = l.hasNode ? FindLinkNode(roads, l) : 0;
+        if ((l.hasEdge && !edge) || (l.hasNode && !node)) {
+            Logf("republicmp  NETWORKS: footpath %s road %s missing or ambiguous, refusing segment",
+                 which, l.hasEdge && !edge ? "edge" : "node");
+            return false;
+        }
+        hover = { edge, node, edge ? l.pointIndex : 0 };
+        Logf("republicmp  NETWORKS:   %s joins a road: edge %s (point %d), node %s", which,
+             edge ? "found" : "-", hover.pointIndex, node ? "found" : "-");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Logf("republicmp  NETWORKS: cannot read footpath %s road link", which);
         return false;
     }
-    bool ok = (!l.hasEdge || edge) && (!l.hasNode || node);
-    Logf("republicmp  NETWORKS:   %s joins a road: edge %s (point %d), node %s", which,
-         !l.hasEdge ? "-" : edge ? "found" : "NOT FOUND", l.pointIndex,
-         !l.hasNode ? "-" : node ? "found" : "NOT FOUND");
-    return ok;
+    return true;
+}
+
+// Let a failed write reach the replay's cleanup and drag reset. Never
+// continue to the release with just part of a crossing installed.
+static void SetRoadHover(const RoadHover& hover)
+{
+    *(long long*)((uintptr_t)g_exe + HOVER_ROAD_EDGE_RVA) = hover.edge;
+    *(int*)((uintptr_t)g_exe + HOVER_ROAD_POINT_RVA) = hover.pointIndex;
+    *(long long*)((uintptr_t)g_exe + HOVER_ROAD_NODE_RVA) = hover.node;
 }
 
 // Layout of an MSVC std::vector header; lets fcaf0 / FUN_14021d2b0 read a
@@ -623,6 +647,11 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
         return false;
     }
 
+    RoadHover startRoad = {}, endRoad = {};
+    if (seg.category == NET_CATEGORY_PEDESTRIAN &&
+        (!ResolveRoadLink(seg.startLink, "start", startRoad) ||
+         !ResolveRoadLink(seg.endLink, "end", endRoad))) return false;
+
     bool saved = false;
     unsigned char savedLmbHeld = 0, savedLmbJustPressed = 0, savedSnapModeA = 0, savedSnapModeB = 0, savedRouteCycleKey = 0;
     long long savedSnapTarget = 0;
@@ -664,7 +693,7 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
             // fc040 is then re-run with fuzzy node matching so the start
             // attaches to the node already at this position. A footpath takes
             // its start's road link from the hover globals there.
-            if (seg.category == NET_CATEGORY_PEDESTRIAN) SetRoadHover(seg.startLink, "start");
+            if (seg.category == NET_CATEGORY_PEDESTRIAN) SetRoadHover(startRoad);
             SetHoveredPort(seg.startPort, "start");
             *(float*)(thisPtr + CURSOR_X_OFFSET) = seg.startNode[0];
             *(float*)(thisPtr + CURSOR_Y_OFFSET) = seg.startNode[1];
@@ -693,7 +722,7 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
             SetHoveredPort(seg.endPort, "end");
             if (seg.category == NET_CATEGORY_PEDESTRIAN) {
                 HoverGlobals_Clear();
-                SetRoadHover(seg.endLink, "end");
+                SetRoadHover(endRoad);
             }
             // Power lines: the tick then lifts the end by the pole height
             // (manager+0x24, 0x4FF3D4) unless a node or an edge is hovered -
