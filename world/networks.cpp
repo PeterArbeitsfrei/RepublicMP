@@ -1886,7 +1886,6 @@ bool Networks_ApplyCommandDemolish(const NetDemolishMsg& msg)
 #define NODE_BUILDINGS_BEGIN_OFFSET 0x70 // node: buildings attached to it
 #define NODE_BUILDINGS_END_OFFSET 0x78
 #define REFRESH_BUILDING_RVA 0x191950    // FUN_140191950(thisPtr, building)
-#define DIR_SCAN_MAX 4096
 
 typedef void (*RefreshBuildingFn)(__int64 thisPtr, __int64 building);
 
@@ -1895,25 +1894,25 @@ struct DirSnapshot {
     int direction;
     NetPiece piece;
 };
-static DirSnapshot g_dirSnapshot[DIR_SCAN_MAX];
+static std::vector<DirSnapshot> g_dirSnapshot;
 
-// Copies every factory connection's direction and identity; -1 on a fault.
-static int ReadFactoryDirections()
+// Keep the capacity between scans. An unobserved tail would let tool clicks
+// change those connections on the clicking PC only.
+static bool ReadFactoryDirections()
 {
-    int n = 0;
+    g_dirSnapshot.clear();
     __try {
         __int64 manager = *(__int64*)(GetWorldThisPtr() + g_categories[NET_CATEGORY_FACTORYCONN].managerOffset);
-        if (!manager) return 0;
+        if (!manager) return true;
         __int64* it = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
         __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
-        for (; it && it < end && n < DIR_SCAN_MAX; ++it) {
+        for (; it && it < end; ++it) {
             __int64 seg = *it;
             if (!seg) continue;
             __int64 n0 = *(__int64*)(seg + SEG_NODE0_OFFSET);
             __int64 n1 = *(__int64*)(seg + SEG_NODE1_OFFSET);
             if (!n0 || !n1) continue;
-            DirSnapshot& s = g_dirSnapshot[n++];
-            memset(&s, 0, sizeof(s));
+            DirSnapshot& s = g_dirSnapshot.emplace_back();
             s.seg = seg;
             s.direction = *(int*)(seg + SEG_DIRECTION_OFFSET);
             memcpy(s.piece.segStart, (const float*)(n0 + NODE_POS_OFFSET), sizeof(s.piece.segStart));
@@ -1922,25 +1921,40 @@ static int ReadFactoryDirections()
                 (int)((*(__int64*)(seg + SEG_POINTS_END_OFFSET) - *(__int64*)(seg + SEG_POINTS_BEGIN_OFFSET)) / 0x18);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+        return false;
     }
-    return n;
+    return true;
 }
 
-// Writes the direction into the local segment and refreshes its buildings.
-// Returns the segment (0 = not found or faulted).
-static __int64 ApplyDirection(const NetDirectionMsg& m, int* outLocalDirection)
+// Use the committed endpoints, allowing only rounding differences. The
+// tool's snap radius would also pick a nearby parallel connection.
+static bool SameDirectionPoint(const float* a, const float* b)
 {
-    const NetCategoryInfo* info = Networks_GetCategoryInfo(m.category);
-    if (!info || m.direction < 0 || m.direction > 2) return 0;
+    return fabsf(a[0] - b[0]) < 0.001f && fabsf(a[1] - b[1]) < 0.001f && fabsf(a[2] - b[2]) < 0.001f;
+}
+
+static __int64 FindDirectionTarget(const NetPiece& piece, bool& reversed)
+{
+    __int64 found = 0;
+    for (const auto& s : g_dirSnapshot) {
+        if (s.piece.segPointCount != piece.segPointCount) continue;
+        bool forward = SameDirectionPoint(s.piece.segStart, piece.segStart) && SameDirectionPoint(s.piece.segEnd, piece.segEnd);
+        bool back = SameDirectionPoint(s.piece.segStart, piece.segEnd) && SameDirectionPoint(s.piece.segEnd, piece.segStart);
+        if (!forward && !back) continue;
+        if (found || (forward && back)) return 0;
+        found = s.seg;
+        reversed = back;
+    }
+    return found;
+}
+
+// Rollback already knows the exact local edge, even when a command cannot
+// identify it. Both paths refresh the buildings at its ends.
+static bool WriteDirection(__int64 seg, int dir)
+{
     __int64 thisPtr = GetWorldThisPtr();
     RefreshBuildingFn refresh = (RefreshBuildingFn)((uintptr_t)g_exe + REFRESH_BUILDING_RVA);
     __try {
-        __int64 manager = *(__int64*)(thisPtr + info->managerOffset);
-        bool reversed = false;
-        __int64 seg = manager ? FindLocalSegment(manager, m.piece, &reversed) : 0;
-        if (!seg) return 0;
-        int dir = (reversed && m.direction) ? 3 - m.direction : m.direction;
         *(int*)(seg + SEG_DIRECTION_OFFSET) = dir;
         __int64 nodes[2] = { *(__int64*)(seg + SEG_NODE0_OFFSET), *(__int64*)(seg + SEG_NODE1_OFFSET) };
         for (__int64 node : nodes) {
@@ -1949,10 +1963,9 @@ static __int64 ApplyDirection(const NetDirectionMsg& m, int* outLocalDirection)
             __int64* last = *(__int64**)(node + NODE_BUILDINGS_END_OFFSET);
             if (first && first < last && *first) refresh(thisPtr, *first);
         }
-        *outLocalDirection = dir;
-        return seg;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+        return false;
     }
 }
 
@@ -2301,40 +2314,47 @@ bool Networks_ApplyCommandGroupTool(const NetGroupToolMsg& msg)
     return ApplyGroupTool(msg);
 }
 
-static std::unordered_map<__int64, int> g_lsDirections;
+static std::unordered_map<__int64, DirSnapshot> g_lsDirections;
 
 void Networks_LockstepDirectionsBaseline()
 {
     g_lsDirections.clear();
-    int n = ReadFactoryDirections();
-    for (int i = 0; i < n; i++) {
-        g_lsDirections[g_dirSnapshot[i].seg] = g_dirSnapshot[i].direction;
-    }
+    if (!ReadFactoryDirections()) return;
+    for (const auto& s : g_dirSnapshot) g_lsDirections.emplace(s.seg, s);
 }
 
 void Networks_LockstepDirectionsDetect()
 {
-    int n = ReadFactoryDirections();
-    for (int i = 0; i < n; i++) {
-        const DirSnapshot& s = g_dirSnapshot[i];
+    if (!ReadFactoryDirections()) return;
+    for (const auto& s : g_dirSnapshot) {
         auto old = g_lsDirections.find(s.seg);
-        if (old == g_lsDirections.end() || old->second == s.direction) continue;
+        if (old == g_lsDirections.end() || old->second.direction == s.direction) continue;
+        // A replacement can occupy the same address between the two scans.
+        const NetPiece& before = old->second.piece;
+        if (before.segPointCount != s.piece.segPointCount || !SameDirectionPoint(before.segStart, s.piece.segStart) ||
+            !SameDirectionPoint(before.segEnd, s.piece.segEnd)) continue;
+        if (!WriteDirection(s.seg, old->second.direction)) continue;
+        bool reversed = false;
+        if (FindDirectionTarget(s.piece, reversed) != s.seg || s.direction < 0 || s.direction > 2) {
+            Logf("republicmp  NETWORKS: factory direction rolled back - no unique change to share");
+            continue;
+        }
         NetDirectionMsg m = {};
         m.category = NET_CATEGORY_FACTORYCONN;
         m.piece = s.piece;
         m.direction = s.direction;
         Commands_Submit(LS_CMD_DIRECTION, &m, sizeof(m));
-        NetDirectionMsg back = m; // this PC's own segment, as it was
-        back.direction = old->second;
-        int local = 0;
-        ApplyDirection(back, &local);
     }
 }
 
 bool Networks_ApplyCommandDirection(const NetDirectionMsg& msg)
 {
-    int local = 0;
-    bool ok = ApplyDirection(msg, &local) != 0;
-    Logf("republicmp  NETWORKS: command direction %d %s", msg.direction, ok ? "applied" : "NOT applied - connection not found");
+    if (msg.category != NET_CATEGORY_FACTORYCONN || msg.direction < 0 || msg.direction > 2 || !ReadFactoryDirections())
+        return false;
+    bool reversed = false;
+    __int64 seg = FindDirectionTarget(msg.piece, reversed);
+    int local = reversed && msg.direction ? 3 - msg.direction : msg.direction;
+    bool ok = seg && WriteDirection(seg, local);
+    Logf("republicmp  NETWORKS: command direction %d %s", msg.direction, ok ? "applied" : "NOT applied");
     return ok;
 }
