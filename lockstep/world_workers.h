@@ -19,6 +19,10 @@
 void WorldWorkers_Bind(const ModHost* host);
 bool WorldWorkers_Install();
 
+// Start on the game thread after loading the shared world or a probe run.
+// Stop may come from the session thread, with no more frames to collect.
+void WorldWorkers_SetActive(bool active);
+
 // Main thread, every frame of a session (commands' collect): a typed change.
 void WorldWorkers_Collect();
 

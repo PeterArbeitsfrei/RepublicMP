@@ -4,6 +4,7 @@
 #include "world_workers.h"
 #include "commands.h"
 #include "../session/save_sync.h"
+#include <atomic>
 #include <string.h>
 #include <limits.h>
 
@@ -59,6 +60,7 @@ typedef void (*SetFn)(U64 widget, float value);
 #define HELD_BIT (1ull << 62)
 #define PRESENT_BIT (1ull << 32)
 static volatile LONG64 g_held[2] = {};
+static std::atomic<bool> g_active{false};
 static const __int64 kSkip = -1; // the readers' "no widget": they leave +630 alone
 
 // Main thread: the session's values, what this PC's field showed at the last
@@ -70,6 +72,20 @@ static bool g_sentValid = false;
 void WorldWorkers_Bind(const ModHost* host)
 {
     ModHost_Bind(host);
+}
+
+void WorldWorkers_SetActive(bool active)
+{
+    // A disconnect can run off the game thread. Stop consulting held
+    // values immediately, even if a final frame is still publishing one.
+    // Reset the game-thread cache only when starting the next world.
+    if (active) {
+        g_started = g_sentValid = false;
+        g_shared[0] = g_shared[1] = g_seen = g_sent = {};
+        InterlockedExchange64(&g_held[0], 0);
+        InterlockedExchange64(&g_held[1], 0);
+    }
+    g_active.store(active);
 }
 
 static int Slot(int player) { return player > 0 && Commands_PerPlayer() ? 1 : 0; } // any player but the host, as the area rule
@@ -100,8 +116,10 @@ static void Hold(int slot, const WorkersMsg& m)
 // demolition command takes its player's; the simulation's own demolitions the host's.
 static __int64 __cdecl WorkersAt(U64 world)
 {
-    U64 v = (U64)InterlockedCompareExchange64(&g_held[Slot(Commands_ApplyingPlayer())], 0, 0);
-    if (v & HELD_BIT) return (v & PRESENT_BIT) ? (__int64)(unsigned)v : kSkip;
+    if (g_active.load()) {
+        U64 v = (U64)InterlockedCompareExchange64(&g_held[Slot(Commands_ApplyingPlayer())], 0, 0);
+        if (v & HELD_BIT) return (v & PRESENT_BIT) ? (__int64)(unsigned)v : kSkip;
+    }
     __try {
         U64 widget = world ? *(U64*)(world + WIDGET_OFFSET) : 0;
         if (!widget) return kSkip;
@@ -125,16 +143,8 @@ static void ShowShared()
     }
 }
 
-void WorldWorkers_Collect()
+static void Collect(const WorkersMsg& local)
 {
-    if (!Commands_Capturing()) {
-        g_started = false;
-        InterlockedExchange64(&g_held[0], 0);
-        InterlockedExchange64(&g_held[1], 0);
-        return;
-    }
-    WorkersMsg local;
-    if (!ReadLocal(local)) return;
     if (!g_started) {
         // The session's start: every PC loaded the same save, every player starts with its value.
         // shortcut: the second player's own value is not saved; a load starts both from the save's.
@@ -159,6 +169,12 @@ void WorldWorkers_Collect()
         return;
     }
     g_seen = local;
+}
+
+void WorldWorkers_Collect()
+{
+    WorkersMsg local;
+    if (Commands_Capturing() && ReadLocal(local)) Collect(local);
 }
 
 bool WorldWorkers_ApplyCommand(const void* data, size_t size)
