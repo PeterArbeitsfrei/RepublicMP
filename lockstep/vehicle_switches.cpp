@@ -4,6 +4,7 @@
 #include "vehicle_switches.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../determinism/determinism.h"
 #include <string.h>
 #include <vector>
 
@@ -83,6 +84,7 @@ static std::vector<Snap> g_snaps;
 static std::vector<BYTE> g_bytes;
 static bool g_taken = false, g_click = false;
 static unsigned long long g_epoch = 0;
+static unsigned g_load = ~0u;
 static unsigned g_frame = 0;
 // Words the interface changes without a click, per kind (word index within one record).
 static std::vector<bool> g_noise[KIND_COUNT];
@@ -236,7 +238,16 @@ static void Compare(const Snap& s, int kind, bool click)
 void VehicleSwitches_Before(bool simBusy)
 {
     g_taken = false;
-    if (!Commands_TakeUi() || simBusy) return;
+    if (!Commands_TakeUi() || simBusy || Determinism_WorldLoading()) return;
+    // A word the old world's interface changed on its own may be an actual
+    // switch on a vehicle in this world. Learn each world's exclusions afresh.
+    unsigned load = Determinism_WorldLoads();
+    if (load != g_load) {
+        for (auto& noise : g_noise) noise.clear();
+        g_noiseLogged = g_heapLogged = 0;
+        g_frame = 0;
+        g_load = load;
+    }
     g_click = Clicked();
     // Frames without a click are compared now and then, to learn the interface's own changes.
     if (!g_click && (++g_frame % SAMPLE_EVERY) != 0) return;
@@ -248,7 +259,8 @@ void VehicleSwitches_After(bool simBusy)
 {
     if (!g_taken) return;
     g_taken = false;
-    if (simBusy || !Commands_TakeUi() || Commands_ApplyEpoch() != g_epoch) return;
+    if (simBusy || !Commands_TakeUi() || Commands_ApplyEpoch() != g_epoch ||
+        Determinism_WorldLoading() || Determinism_WorldLoads() != g_load) return;
     for (const Snap& s : g_snaps)
         for (int k = 0; k < KIND_COUNT; k++) Compare(s, k, g_click);
 }
