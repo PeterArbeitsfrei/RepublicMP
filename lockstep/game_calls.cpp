@@ -84,7 +84,7 @@ enum {
     // The routine reads the depot window's dragged vehicle (exe+996b98): it travels as argument 0,
     // and every PC puts it in its own global for the call.
     CALL_DRAG,
-    // The rename window's write (5290 = swprintf): a city's or a crossroad's name goes to rename.cpp.
+    // The rename window's write (5290 = swprintf): city, building and crossroad names go to rename.cpp.
     CALL_RENAME,
     // A window that makes the call on every frame it is open: the same call again within
     // REPEAT_MS is the same request, taken here but sent again only REFRESH_MS after the last.
@@ -721,7 +721,7 @@ static U64 Run(unsigned index, const U64* a)
     case CALL_LOCAL:
         return CallSite(s, a);
     case CALL_RENAME:
-        // Other names (buildings, vehicles, line copies) are written here and carried as they were.
+        // Other names (vehicles, line copies) are written here and carried as they were.
         return Rename_Capture(a[0], a[1], a[2]) ? 0 : CallSite(s, a);
     case CALL_NEW_CITY:
         return NewCity_Capture(a[1], a[2]) ? 0 : CallSite(s, a);
