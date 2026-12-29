@@ -6,6 +6,7 @@
 #include "world_refs.h"
 #include <string.h>
 #include <vector>
+#include <algorithm>
 
 #define WORLD_RVA 0x9D4F10
 #define VEHICLES_OFFSET 0x12810
@@ -24,6 +25,7 @@
 #define NAME_FLAG 0x108          // a vehicle's custom-name flag and its name (0x40 characters at +0x10a): text
 #define NAME_END ((0x10A + 0x40 + 3) & ~3u)
 #define SAMPLE_EVERY 16
+#define MAX_CARGO_RECORDS 4096 // StateHash's limit for resource entries
 
 enum { KIND_VEHICLE = 0, KIND_STOP = 1, KIND_CARGO = 2, KIND_COUNT = 3 };
 static const unsigned kListAt[KIND_COUNT] = { 0, STOPS_LIST, CARGO_LIST };
@@ -68,7 +70,7 @@ static U64 Records(U64 vehicle, int kind, unsigned* count)
     if (!Copy(v, (const void*)(vehicle + kListAt[kind]), 16) || !v[0] || v[1] < v[0] || (v[1] - v[0]) % kRecordBytes[kind])
         return 0;
     U64 n = (v[1] - v[0]) / kRecordBytes[kind];
-    if (n > MAX_RECORDS) return 0;
+    if (n > (kind == KIND_CARGO ? MAX_CARGO_RECORDS : MAX_RECORDS)) return 0;
     *count = (unsigned)n;
     return v[0];
 }
@@ -93,8 +95,31 @@ static bool Clicked()
     return g_exeBase[DOWN_RVA] || g_exeBase[PRESS_RVA] || g_exeBase[ENTER_RVA] || g_exeBase[KEYPAD_ENTER_RVA];
 }
 
+// A long Advanced setup list costs up to 64 KiB per vehicle. Only snapshot
+// those shown in a vehicle window or its picker (as in CargoSettings).
+// Replay must not depend on which windows the receiving PC has open.
+static void CargoWindows(std::vector<U64>& shown)
+{
+    constexpr unsigned windows = 0xCAC0, objectAt = 0x240, kindAt = 0x248, parentAt = 0x5C8;
+    constexpr unsigned vehicleWindow = 1, picker = 0xD;
+    U64 w[2] = {};
+    if (!Copy(w, World() + windows, sizeof(w)) || !w[0] || w[1] < w[0] ||
+        (w[1] - w[0]) % 8 || (w[1] - w[0]) / 8 > 4096) return;
+    for (U64 at = w[0]; at < w[1]; at += 8) {
+        U64 win = 0, object = 0;
+        unsigned kind = 0;
+        if (!Copy(&win, (const void*)at, 8) || !win || !Copy(&kind, (const void*)(win + kindAt), 4)) continue;
+        if (kind == picker && (!Copy(&win, (const void*)(win + parentAt), 8) || !win ||
+                               !Copy(&kind, (const void*)(win + kindAt), 4))) continue;
+        if (kind == vehicleWindow && Copy(&object, (const void*)(win + objectAt), 8) && object) shown.push_back(object);
+    }
+    std::sort(shown.begin(), shown.end());
+}
+
 static bool TakeSnapshot()
 {
+    std::vector<U64> shown;
+    bool readWindows = false;
     g_snaps.clear();
     g_bytes.clear();
     U64 v[2] = {};
@@ -110,6 +135,13 @@ static bool TakeSnapshot()
         U64 begin[KIND_COUNT] = { vehicle, 0, 0 };
         s.records[KIND_VEHICLE] = 1;
         for (int k = KIND_STOP; k < KIND_COUNT; k++) begin[k] = Records(vehicle, k, &s.records[k]);
+        if (s.records[KIND_CARGO] > MAX_RECORDS) {
+            if (!readWindows) {
+                CargoWindows(shown);
+                readWindows = true;
+            }
+            if (!std::binary_search(shown.begin(), shown.end(), vehicle)) s.records[KIND_CARGO] = 0;
+        }
         bool ok = true;
         for (int k = 0; k < KIND_COUNT && ok; k++) {
             s.at[k] = g_bytes.size();
