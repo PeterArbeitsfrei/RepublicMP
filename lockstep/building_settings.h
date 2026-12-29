@@ -6,7 +6,7 @@
 // building object, all written directly by the window code - found through
 // the window functions FUN_1406f8cc0 / FUN_140718fc0 / FUN_14071a540 / ...
 // and the building save routine FUN_1401edc40. A changed field travels with
-// the building's position and type category; every PC finds its building by
+// the building's ID, position and type category. Every PC finds its building by
 // them, writes the value and, where the window does so too, runs the game's
 // follow-up function (pipeline mode / resource: FUN_1401b7af0 or
 // FUN_1401b7c00; auto purchase: FUN_1401754d0).
@@ -29,6 +29,7 @@ struct BuildingSettingMsg {
     int field;      // index into the field table, or SETTINGS_FIELD_SLOT
     int category;   // building type category (type+0x360)
     float pos[3];   // building position (+0x350)
+    unsigned buildingId;        // same ID as Ref_Building, in the former x64 padding
     unsigned long long value;   // raw field bytes (fields up to 8 bytes)
     int slot;       // SETTINGS_FIELD_SLOT: storage slot index
     int count;      // SETTINGS_FIELD_SLOT: entries
