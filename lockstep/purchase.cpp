@@ -346,8 +346,11 @@ static PressOutcome Capture(const CONTEXT* c, PurchaseMsg& m, const char** why)
             return PRESS_REFUSE;
         }
         if (target == USED_TARGET) {
+            if (!UsedFind(world, type, &m.usedAge, &m.usedAge2)) {
+                *why = "used offer missing";
+                return PRESS_REFUSE;
+            }
             m.used = 1;
-            UsedFind(world, type, &m.usedAge, &m.usedAge2);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *why = "fault";
@@ -600,20 +603,21 @@ static const char* ReplayVehicle(BYTE* world, const PurchaseMsg& m, BYTE* type, 
         if (!customsDepot && realistic && (cat == 1 || cat == 4) && !customs) return "not carried (used, no customs house)";
     }
     int slot = -1;
-    const char* fail = nullptr;
-    if (!slotOf(world, depot, type, 0, &slot)) fail = "refused (depot full)";
-    if (!m.used && realistic && (cat == 1 || cat - 4 <= 1) && !customsDepot) {
-        if (!*(BYTE**)(win + 0x2C0) && !*(BYTE**)(win + 0x2C8)) {
-            if (!fail) fail = "refused (no customs house)";
-        } else if (m.avail >= *(float*)(type + 0x8624)) {
-            if (!fail) fail = "refused (not available)";
-        } else if (!fail && (!customs || !slotOf(world, customs, type, 0, &slot) || slot < 0)) {
-            fail = "refused (customs house full)";
-        }
+    if (!slotOf(world, depot, type, 0, &slot)) return "refused (depot full)";
+    if (realistic && !customsDepot && (cat == 1 || cat == 4 || (!m.used && cat == 5))) {
+        if (!*(BYTE**)(win + 0x2C0) && !*(BYTE**)(win + 0x2C8)) return "refused (no customs house)";
+        if (!m.used && m.avail >= *(float*)(type + 0x8624)) return "refused (not available)";
+        // Used road and rail vehicles also start in the customs house's list.
+        // A slot returned for the destination depot is not a slot there.
+        slot = -1;
+        if (!customs || !slotOf(world, customs, type, 0, &slot)) return "refused (customs house full)";
+        if (slot < 0) return "refused (no slot)";
     }
-    if (!CanPay(world, m.rubles, m.dollars) && !fail) fail = "refused (money)";
-    if (campaign != -1) fail = ((CampaignFn)(g_exeBase + 0x627E80))(world, depot, type + 0x200) ? "refused (campaign)" : nullptr;
-    if (fail) return fail;
+    if (customsDepot && slot < 0) return "refused (no slot)";
+    // A campaign can override affordability, but cannot supply a missing slot.
+    if (campaign != -1) {
+        if (((CampaignFn)(g_exeBase + 0x627E80))(world, depot, type + 0x200)) return "refused (campaign)";
+    } else if (!CanPay(world, m.rubles, m.dollars)) return "refused (money)";
     if (Banned(world, m.kind, cat)) return "refused (banned)";
     Pay(world, m.rubles, m.dollars);
     __int64 trailers = (*(BYTE**)(type + 0x7C10) - *(BYTE**)(type + 0x7C08)) / 0x110;
@@ -628,7 +632,6 @@ static const char* ReplayVehicle(BYTE* world, const PurchaseMsg& m, BYTE* type, 
         ((UsedApplyFn)(g_exeBase + 0x660A70))(rec, v);
     };
     if (customsDepot) {
-        if (slot < 0) return "refused (no slot)";
         BYTE* v = create(world, type, depot, 1, trailers ? 0 : minusOne, 0, 0, (unsigned)slot, 0, 1, 0);
         addToSlot(slotList(depot), v);
         *bought = v;
@@ -642,7 +645,6 @@ static const char* ReplayVehicle(BYTE* world, const PurchaseMsg& m, BYTE* type, 
         return nullptr;
     }
     // Another depot.
-    if (realistic && (cat == 1 || cat == 4) && slot < 0) return "refused (no slot)";
     BYTE* v = create(world, type, depot, 1, trailers ? 0 : minusOne, 0, 0, minusOne, 0, 1, 0);
     *bought = v;
     if (trailers) {
@@ -690,6 +692,13 @@ static const char* Replay(const PurchaseMsg& m, BYTE** bought)
         // A building without a type is still a construction site: the depot was finished on the
         // clicking PC only (the games had split), and 3e3f40 faulted on its type here.
         if (!*(BYTE**)(depot + 0x318)) return "the depot is not finished here";
+        if (m.used) {
+            // Another command may have bought the first offer of this type.
+            // Match both values carried by the click before changing variants or paying.
+            double age, age2;
+            if (!UsedFind(world, type, &age, &age2) || age != m.usedAge || age2 != m.usedAge2)
+                return "refused (used offer changed)";
+        }
         if (!WriteVariants(type, m)) return "the trailers differ";
         int campaign = *(int*)(g_exeBase + CAMPAIGN_RVA);
         if (m.kind >= 5) return ReplayBlueprint(world, m, type, depot, campaign);
