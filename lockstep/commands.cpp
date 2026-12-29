@@ -823,6 +823,23 @@ static void PlayerBoundary(unsigned long long completed)
     }
 }
 
+static void OrderCommand(Command& c, unsigned long long completed)
+{
+    c.afterTick = completed;
+    c.seq = ++g_seq;
+    Apply(c);
+    if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(c.kind, c.afterTick, c.player, c.data.data(), c.data.size());
+    else if (g_capturing) g_record.push_back(std::move(c));
+}
+
+static void OrderCityName(unsigned long long completed, const void* data, size_t size)
+{
+    Command c;
+    c.kind = LS_CMD_RENAME;
+    c.data.assign((const BYTE*)data, (const BYTE*)data + size);
+    OrderCommand(c, completed);
+}
+
 void Commands_Boundary(unsigned long long completed)
 {
     // Loading the shared world enables capture before the lockstep sockets
@@ -846,18 +863,15 @@ void Commands_Boundary(unsigned long long completed)
         }
         return;
     }
-    if (g_session == COMMANDS_HOST) Rename_ShareNewCities();
+    if (g_session == COMMANDS_HOST) Rename_PrimeCities();
     std::vector<Command> due;
     Lock();
     due.swap(g_outbox);
     Unlock();
-    for (Command& c : due) {
-        c.afterTick = completed;
-        c.seq = ++g_seq;
-        Apply(c);
-        if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(c.kind, c.afterTick, c.player, c.data.data(), c.data.size());
-        else if (g_capturing) g_record.push_back(std::move(c));
-    }
+    for (Command& c : due) OrderCommand(c, completed);
+    // An idle frame has no boundary. Finish the host's names now, before a
+    // later manual rename. Leave unrelated arrivals in the outbox for next time.
+    if (g_session == COMMANDS_HOST) Rename_ShareNewCities(completed, OrderCityName);
 }
 
 // ---------------------------------------------------------------------------
