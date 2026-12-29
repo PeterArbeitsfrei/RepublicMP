@@ -4,8 +4,10 @@
 #include "source_slots.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../determinism/determinism.h"
 #include <algorithm>
 #include <string.h>
+#include <unordered_set>
 #include <vector>
 
 #define WORLD_RVA 0x9D4F10
@@ -23,7 +25,6 @@
 #define SLOTS_OFFSET 0xF78
 #define SLOT_BYTES 0x10
 #define MAX_SLOTS 64
-#define MAX_BUILDINGS 8
 #define MAX_WINDOWS 4096
 #define MAX_LIST 1000000
 #define ADD_SOURCE_RVA 0x1D51A0
@@ -179,19 +180,11 @@ U64 SourceSlots_AddSourceTool(U64 world, U64 a2)
 static std::vector<Slots> g_held;
 static bool g_taken = false;
 static unsigned long long g_epoch = 0;
+static unsigned g_load;
 
 static bool Clicked()
 {
     return g_exeBase[DOWN_RVA] || g_exeBase[PRESS_RVA] || g_exeBase[ENTER_RVA] || g_exeBase[KEYPAD_ENTER_RVA];
-}
-
-static void Hold(U64 building, const std::vector<U64>& buildings)
-{
-    if (!building || g_held.size() >= MAX_BUILDINGS || !std::binary_search(buildings.begin(), buildings.end(), building)) return;
-    for (const Slots& s : g_held)
-        if (s.building == building) return;
-    Slots s;
-    if (ReadSlots(building, s) && s.count) g_held.push_back(s);
 }
 
 // The window's building and the buildings of open windows (a selection window counts as its parent).
@@ -203,8 +196,16 @@ static void Shown()
     buildings.resize((size_t)((v[1] - v[0]) / 8));
     if (buildings.empty() || !Copy(buildings.data(), (const void*)v[0], buildings.size() * 8)) return;
     std::sort(buildings.begin(), buildings.end());
+    // Any open office can change sources. Keep first-seen order, including
+    // picker parents, and snapshot each building only once.
+    std::unordered_set<U64> seen;
+    auto hold = [&](U64 b) {
+        if (!b || !std::binary_search(buildings.begin(), buildings.end(), b) || !seen.insert(b).second) return;
+        Slots s = {};
+        if (ReadSlots(b, s) && s.count) g_held.push_back(s);
+    };
     U64 building = 0;
-    if (Copy(&building, World() + WINDOW_BUILDING, 8)) Hold(building, buildings);
+    if (Copy(&building, World() + WINDOW_BUILDING, 8)) hold(building);
     U64 w[2] = {};
     if (!Copy(w, g_exeBase + WINDOWS_RVA, 16) || !w[0] || w[1] < w[0] || (w[1] - w[0]) / 8 > MAX_WINDOWS) return;
     std::vector<U64> windows((size_t)((w[1] - w[0]) / 8));
@@ -213,10 +214,10 @@ static void Shown()
         U64 object = 0, parent = 0;
         unsigned kind = 0;
         if (!win || !Copy(&kind, (const void*)(win + WINDOW_KIND), 4) || !Copy(&object, (const void*)(win + WINDOW_OBJECT), 8)) continue;
-        Hold(object, buildings);
+        hold(object);
         if (kind == PICKER_WINDOW && Copy(&parent, (const void*)(win + WINDOW_PARENT), 8) && parent &&
             Copy(&object, (const void*)(parent + WINDOW_OBJECT), 8))
-            Hold(object, buildings);
+            hold(object);
     }
 }
 
@@ -224,9 +225,10 @@ void SourceSlots_Before(bool simBusy)
 {
     g_taken = false;
     g_held.clear();
-    if (simBusy || !Commands_TakeUi() || !Clicked()) return;
-    Shown();
+    if (simBusy || !Commands_TakeUi() || !Clicked() || Determinism_WorldLoading()) return;
+    g_load = Determinism_WorldLoads();
     g_epoch = Commands_ApplyEpoch();
+    Shown();
     g_taken = !g_held.empty();
 }
 
@@ -234,7 +236,8 @@ void SourceSlots_After(bool simBusy)
 {
     if (!g_taken) return;
     g_taken = false;
-    if (!simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch)
+    if (!simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch &&
+        !Determinism_WorldLoading() && Determinism_WorldLoads() == g_load)
         for (const Slots& s : g_held) Take(s, "a window");
     g_held.clear();
 }
