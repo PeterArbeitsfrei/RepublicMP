@@ -50,7 +50,9 @@ static const Pinned kPinned[] = {
 struct CrimeMsg {
     unsigned magic;
     RouteRef building;
-    unsigned index, check; // the case's place in the building's +1388 and a check of its +4 and +70
+    unsigned index, count; // a closed case can shift an identical case into this row
+    unsigned type;
+    int kind;
 };
 #pragma pack(pop)
 
@@ -64,18 +66,6 @@ void CrimeCancel_Bind(const ModHost* host)
 
 static U64 Q(U64 at) { return *(U64*)at; }
 
-static unsigned CaseCheck(U64 c)
-{
-    unsigned w[3] = { 0x43524d45u, *(unsigned*)(c + CASE_TYPE), *(unsigned*)(c + CASE_KIND) };
-    unsigned h = 2166136261u;
-    for (unsigned v : w)
-        for (int b = 0; b < 4; b++) {
-            h ^= (v >> (8 * b)) & 0xffu;
-            h *= 16777619u;
-        }
-    return h | 1u;
-}
-
 // The relay's question (the interface thread, the press hovered on a row not acted yet):
 // carried here, it marks the row acted ([rbp+150]) and nothing of the effect is made.
 static void __cdecl Capture(U64 c, U64 world, U64 list, U64 rbp)
@@ -88,13 +78,17 @@ static void __cdecl Capture(U64 c, U64 world, U64 list, U64 rbp)
         U64 begin = Q(list), end = Q(list + 8);
         m.index = UINT_MAX;
         if (world != (U64)(g_exeBase + WORLD_RVA) || !c) why = "registers";
-        else if (end < begin || (end - begin) % 8 || (end - begin) / 8 > MAX_CASES) why = "the case list";
+        else if (!begin || end < begin || (end - begin) % 8 || (end - begin) / 8 > MAX_CASES) why = "the case list";
         else {
             for (U64 at = begin; at < end; at += 8)
                 if (Q(at) == c) m.index = (unsigned)((at - begin) / 8);
             if (m.index == UINT_MAX) why = "the case is not in its list";
             else if (!Ref_Building(list - CASE_LIST, m.building)) why = "the building is not in the world's list";
-            else m.check = CaseCheck(c);
+            else {
+                m.count = (unsigned)((end - begin) / 8);
+                m.type = *(unsigned*)(c + CASE_TYPE);
+                m.kind = *(int*)(c + CASE_KIND);
+            }
         }
         *(BYTE*)(rbp + 0x150) = 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -109,19 +103,21 @@ bool CrimeCancel_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(CrimeMsg)) return false;
     CrimeMsg m;
     memcpy(&m, data, sizeof(m));
-    if (m.magic != MAGIC || m.index >= MAX_CASES || !(m.check & 1)) return false;
+    if (m.magic != MAGIC || m.index >= m.count || m.count > MAX_CASES) return false;
     const char* why = nullptr;
     __try {
         U64 world = (U64)(g_exeBase + WORLD_RVA), b = Ref_BuildingAt(m.building), c = 0;
         if (b) {
             U64 begin = Q(b + CASE_LIST), end = Q(b + CASE_LIST + 8);
-            if (end >= begin && m.index < (end - begin) / 8) c = Q(begin + (U64)m.index * 8);
+            if (begin && end >= begin && end - begin == (U64)m.count * 8)
+                c = Q(begin + (U64)m.index * 8);
         }
         if (!b) why = "the building is gone";
         else if (!Commands_BuildingInArea(b)) why = "the building is outside the player's area";
-        else if (!c || CaseCheck(c) != m.check) why = "the case differs here";
+        else if (!c || *(unsigned*)(c + CASE_TYPE) != m.type || *(int*)(c + CASE_KIND) != m.kind)
+            why = "the case differs here";
         else {
-            int kind = *(int*)(c + CASE_KIND);
+            int kind = m.kind;
             bool counted = kind == 0 || kind == 2 || kind == 3;
             U64 owner = Q(c + CASE_OWNER);
             U64 ob = owner ? Q(owner + OWNER_BUILDING) : 0;
