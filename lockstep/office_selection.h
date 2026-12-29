@@ -12,6 +12,9 @@
 // change is sent whole, and every PC writes it (the offices by identity) at
 // the boundary. Two players changing it at once end with the later one on
 // every PC. The assignments the tool makes are game calls (game_calls.cpp).
+// A new selection over 64 offices, or a quick slot over 32, is restored
+// independently to its last valid group. Saves already beyond either limit
+// are left untouched. Polling needs an encodable baseline in that world.
 #pragma once
 
 #include "host.h"
