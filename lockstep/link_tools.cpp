@@ -610,8 +610,11 @@ static const char* CopyStops(U64 world, U64 source, U64 target)
 {
     __try {
         U64 sb = Q(source + 0x680), se = Q(source + 0x688);
-        if (se < sb || (se - sb) % 8 || (se - sb) / 8 > 4096) return "its stops are unreadable";
-        int count = (int)((se - sb) / 8) - (*(BYTE*)(source + 0x5FD) ? 1 : 0);
+        // A previous copy can leave 4096 stops plus the recipient's own
+        // loop stop. That last entry is never transferred to the next vehicle.
+        int skip = *(BYTE*)(source + 0x5FD) ? 1 : 0;
+        if (se < sb || (se - sb) % 8 || (se - sb) / 8 > 4096u + skip) return "its stops are unreadable";
+        int count = (int)((se - sb) / 8) - skip;
         if (count < 0) return "it has no stops";
         RefreshFn refresh = (RefreshFn)(g_exeBase + COPY_REFRESH_RVA);
         ResizeFn stations = (ResizeFn)(g_exeBase + COPY_STATIONS_RVA);
