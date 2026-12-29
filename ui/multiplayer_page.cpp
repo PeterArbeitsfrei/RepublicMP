@@ -649,6 +649,9 @@ static void SessionTab(float left, float right, float bottom, float s)
             ry += 90 * s;
         }
     }
+    if ((st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME) && LockstepNet_ContentWarning()[0])
+        WrappedLabel(GAME_FONT_ARIAL, 22 * s, ImVec2(right, 760 * s), 460 * s, 3, kRowRed,
+                     "Content differed at join. Check DLCs, Workshop items and load order.");
     // The game is left (Stop hosting / Disconnect) only after the session's first moments.
     bool canStop = SaveSync_GetSessionAgeMs() >= SAVE_SYNC_STOP_BUTTON_DELAY_MS;
     if (Row("##stop", host ? "STOP HOSTING" : "DISCONNECT", right + 230 * s, bottom, s, canStop))

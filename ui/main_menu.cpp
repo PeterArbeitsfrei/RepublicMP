@@ -170,6 +170,8 @@ static void LockstepPanel(bool host)
             Wrapped(kGreen, "Flow: steady");
     }
 
+    const char* warning = LockstepNet_ContentWarning();
+    if (warning[0]) Wrapped(kYellow, "%s", warning);
     const char* desync = LockstepNet_Desync();
     unsigned long long matched = LockstepNet_LastMatchedTick();
     if (desync[0]) {

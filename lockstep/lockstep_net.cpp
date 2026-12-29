@@ -289,6 +289,26 @@ static bool g_hostStateKnown = false;
 static LsState g_hostState = { 1, 1 };
 static LsPlayers g_list = {};                  // the host's last player list (g_listLock)
 
+// The same text message also carries join refusals. Mark only an admitted
+// content difference, so the session monitor still sees its first bad tick.
+static const char kWarningPrefix[] = "Content warning: ";
+static char g_contentWarning[256] = ""; // latest warning this session, under g_listLock
+
+static void SetContentWarning(const char* text)
+{
+    LockScope lock(g_listLock);
+    strncpy_s(g_contentWarning, text, _TRUNCATE);
+}
+
+const char* LockstepNet_ContentWarning()
+{
+    if (!g_locksReady) return "";
+    static thread_local char snapshot[sizeof(g_contentWarning)];
+    LockScope lock(g_listLock);
+    memcpy(snapshot, g_contentWarning, sizeof(snapshot));
+    return snapshot;
+}
+
 // Both sides: the host's waits for a player (the admission window full), the
 // ticks granted so far and the player's grants not run yet (for the interface).
 static volatile ULONGLONG g_lastStallMs = 0;
@@ -369,9 +389,17 @@ static void Dispatch(LsMessage& m)
         return;
     }
     if (m.type == LS_DESYNC) {
-        size_t n = m.data.size() < sizeof(g_desync) - 1 ? m.data.size() : sizeof(g_desync) - 1;
-        memcpy(g_desync, m.data.data(), n);
-        g_desync[n] = 0;
+        if (g_isHost) return;
+        char text[sizeof(g_desync)];
+        size_t n = m.data.size() < sizeof(text) - 1 ? m.data.size() : sizeof(text) - 1;
+        if (n) memcpy(text, m.data.data(), n);
+        text[n] = 0;
+        if (!strncmp(text, kWarningPrefix, sizeof(kWarningPrefix) - 1)) {
+            SetContentWarning(text);
+            Logf("republicmp  LOCKSTEP: %s", text);
+            return;
+        }
+        strcpy_s(g_desync, text);
         Logf("republicmp  LOCKSTEP: the host reports - %s", g_desync);
         unsigned long long tick = 0;
         if (sscanf_s(g_desync, "the games differ after tick %llu", &tick) == 1) {
@@ -571,6 +599,7 @@ static void ResetState()
     g_resyncReceived = false;
     EnterCriticalSection(&g_listLock);
     memset(&g_list, 0, sizeof(g_list));
+    g_contentWarning[0] = 0;
     LeaveCriticalSection(&g_listLock);
     g_lastStallMs = 0;
     g_stalls = 0;
@@ -658,7 +687,15 @@ int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel,
             }
         }
         StartPeer(s, hello.nick, ip);
-        if (differs[0]) Send(g_peers[g_peerSlots - 1], LS_DESYNC, differs, strlen(differs)); // playing anyway: said on its page
+        if (differs[0]) {
+            char warning[sizeof(g_contentWarning)];
+            _snprintf_s(warning, sizeof(warning), _TRUNCATE,
+                        "%s%s and the host have different content (vehicle types %u vs %u, build menu %u vs %u). "
+                        "Check Workshop items, load order and DLCs.",
+                        kWarningPrefix, hello.nick, hello.content.vehicles, mine.vehicles, hello.content.buildings, mine.buildings);
+            SetContentWarning(warning);
+            Send(g_peers[g_peerSlots - 1], LS_DESYNC, warning, strlen(warning));
+        }
         Logf("republicmp  LOCKSTEP: %s (%s) connected - %d of %d", hello.nick, ip, g_peerSlots, expected);
     }
     NetworkClose(listener);
@@ -755,6 +792,7 @@ void LockstepNet_ForgetSession()
     if (!g_locksReady) return;
     EnterCriticalSection(&g_listLock);
     memset(&g_list, 0, sizeof(g_list));
+    g_contentWarning[0] = 0;
     LeaveCriticalSection(&g_listLock);
 }
 

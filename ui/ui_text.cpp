@@ -509,6 +509,8 @@ static const Entry kRussian[] = {
     { "Re-sync in:", "Ресинк через:" },
     { "No automatic re-sync pending.", "Автоматический ресинк не запланирован." },
     { "No desync detected.", "Десинк не обнаружен." },
+    { "Content differed at join. Check DLCs, Workshop items and load order.",
+      "При подключении контент различался. Проверьте DLC, моды и порядок их загрузки." },
     { "STOP HOSTING", "Завершить сессию" },
     { "DISCONNECT", "Отключиться" },
     { "Multiplayer", "Мультиплеер" },
