@@ -12,6 +12,7 @@
 #include "../session/workshop.h"
 #include "../session/save_sync.h"
 #include <deque>
+#include <atomic>
 #include <vector>
 #include <string.h>
 #include <stdio.h>
@@ -85,7 +86,7 @@ struct Peer {
     char nick[PROFILE_NICK_BYTES];
     char ip[48];
     unsigned long long completed; // host: the player's ticks run (ACK)
-    volatile ULONGLONG lastReceived;
+    std::atomic<ULONGLONG> lastReceived;
     volatile ULONGLONG rttMs;
     volatile bool rttKnown;
     LsHash early[LS_HASH_KEEP];   // host: summaries that came before the host's own
@@ -498,7 +499,7 @@ static void ReceiveLoop(int index)
         m.type = h.type;
         m.data.resize(h.size);
         if (h.size && !NetworkRecvExact(peer.sock, m.data.data(), h.size)) break;
-        peer.lastReceived = GetTickCount64();
+        peer.lastReceived.store(GetTickCount64(), std::memory_order_relaxed);
         if (h.type == LS_BYE) {
             Logf(g_isHost ? "republicmp  LOCKSTEP: %s left" : "republicmp  LOCKSTEP: the host left", peer.nick);
             break;
@@ -1057,13 +1058,21 @@ void LockstepNet_Ping()
     }
 }
 
+// The receive thread can publish a newer timestamp after the session thread
+// samples the clock. Read it once and count a newer packet as fresh.
+static ULONGLONG SilenceMs(const Peer& peer, ULONGLONG now)
+{
+    ULONGLONG last = peer.lastReceived.load(std::memory_order_relaxed);
+    return now > last ? now - last : 0;
+}
+
 int LockstepNet_DropSilent(unsigned long long ms)
 {
     int dropped = 0;
     ULONGLONG now = GetTickCount64();
     for (int i = 0; i < g_peerSlots; i++) {
         Peer& p = g_peers[i];
-        if (!p.connected || now - p.lastReceived <= ms) continue;
+        if (!p.connected || SilenceMs(p, now) <= ms) continue;
         Logf("republicmp  LOCKSTEP: %s stopped answering - dropped", p.nick);
         p.connected = false;
         NetworkShutdown(p.sock); // its receive thread ends
@@ -1157,8 +1166,12 @@ LockstepFlow LockstepNet_Flow()
 ULONGLONG LockstepNet_MsSinceReceived()
 {
     ULONGLONG now = GetTickCount64(), quiet = 0;
-    for (int i = 0; i < g_peerSlots; i++)
-        if (g_peers[i].connected && now - g_peers[i].lastReceived > quiet) quiet = now - g_peers[i].lastReceived;
+    for (int i = 0; i < g_peerSlots; i++) {
+        const Peer& p = g_peers[i];
+        if (!p.connected) continue;
+        ULONGLONG elapsed = SilenceMs(p, now);
+        if (elapsed > quiet) quiet = elapsed;
+    }
     return quiet;
 }
 
