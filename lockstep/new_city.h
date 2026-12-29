@@ -14,6 +14,12 @@
 
 #include "host.h"
 
+// One world list holds both cities and named areas. Its length is a local
+// scan limit, not a message limit: only one 32-bit index travels per edit.
+// Keep the pointer list bounded at 512 KiB even on large maps.
+inline constexpr unsigned CITY_LIST = 0x10348;
+inline constexpr unsigned MAX_CITIES = 65536;
+
 void NewCity_Bind(const ModHost* host);
 
 // At the 32f450 call (game_calls): true when the city became a command (the

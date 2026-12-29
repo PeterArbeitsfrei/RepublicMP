@@ -2,6 +2,7 @@
 // See rename.h. Follows SoylentGreed's rename route (RepublicLAN, read against
 // the disassembly of 1.1.1.9).
 #include "rename.h"
+#include "new_city.h"
 #include "commands.h"
 #include <string.h>
 #include <vector>
@@ -9,11 +10,9 @@
 typedef unsigned __int64 U64;
 
 #define WORLD_RVA 0x9D4F10
-#define CITY_LIST 0x10348
 #define CITY_NAME 0x10
 #define CITY_POSITION 4
 #define CITY_CHARS 0x20
-#define MAX_CITIES 4096
 #define ROAD_NETWORK 0xF7A0
 #define NETWORK_NODES 0x298
 #define JUNCTION_OF_NODE 0xC0

@@ -7,8 +7,6 @@
 typedef unsigned __int64 U64;
 
 #define WORLD_RVA 0x9D4F10
-#define CITY_LIST 0x10348
-#define MAX_CITIES 4096
 #define MAKE_CITY 0x32F450     // (world, float position[3], name): a new city record
 #define ASSIGN_CITY 0x32FF40   // (world, float position[3]): the buildings around take the new city
 #define MAX_CHARS 0x40
@@ -95,7 +93,7 @@ bool NewCity_ApplyCommand(const void* data, size_t size)
         ((MakeFn)(g_exeBase + MAKE_CITY))(world, made, name);
         ((AssignFn)(g_exeBase + ASSIGN_CITY))(world, assigned);
         U64 b = *(U64*)(world + CITY_LIST), e = *(U64*)(world + CITY_LIST + 8);
-        if (b && e >= b && (e - b) / 8 <= MAX_CITIES) cities = (unsigned)((e - b) / 8);
+        if (b && e >= b && (e - b) % 8 == 0 && (e - b) / 8 <= MAX_CITIES) cities = (unsigned)((e - b) / 8);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         why = "the game's routine faulted";
     }
