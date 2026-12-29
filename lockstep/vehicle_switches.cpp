@@ -2,6 +2,7 @@
 // See vehicle_switches.h. The comparison follows SoylentGreed's interface
 // switches (RepublicLAN, read against the disassembly of 1.1.1.9).
 #include "vehicle_switches.h"
+#include "switch_targets.h"
 #include "commands.h"
 #include "world_refs.h"
 #include <string.h>
@@ -19,7 +20,6 @@
 #define CARGO_LIST 0x3B8         // cargo records, 0x10 each
 #define CARGO_BYTES 0x10
 #define MAX_RECORDS 256
-#define MAX_VEHICLES 16384
 #define MAX_WORDS 60
 #define NAME_FLAG 0x108          // a vehicle's custom-name flag and its name (0x40 characters at +0x10a): text
 #define NAME_END ((0x10A + 0x40 + 3) & ~3u)
@@ -97,12 +97,9 @@ static bool TakeSnapshot()
 {
     g_snaps.clear();
     g_bytes.clear();
-    U64 v[2] = {};
-    if (!Copy(v, World() + VEHICLES_OFFSET, 16) || !v[0] || v[1] < v[0] || (v[1] - v[0]) / 8 > MAX_VEHICLES) return false;
-    size_t n = (size_t)((v[1] - v[0]) / 8);
-    std::vector<U64> list(n);
-    if (n && !Copy(list.data(), (const void*)v[0], n * 8)) return false;
-    g_snaps.reserve(n);
+    std::vector<U64> list;
+    if (!SwitchTargets::Collect(World(), VEHICLES_OFFSET, SwitchTargets::Kind::Vehicles, Copy, list)) return false;
+    g_snaps.reserve(list.size());
     for (U64 vehicle : list) {
         if (!vehicle) continue;
         Snap s = {};

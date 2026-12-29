@@ -2,6 +2,7 @@
 // See building_switches.h. The comparison follows SoylentGreed's interface
 // switches (RepublicLAN, read against the disassembly of 1.1.1.9).
 #include "building_switches.h"
+#include "switch_targets.h"
 #include "commands.h"
 #include "world_refs.h"
 #include "building_settings.h"
@@ -22,7 +23,6 @@
 #define REGION_STRIDE 0x1000
 #define MAX_SLOTS 64
 #define MAX_ENTRIES 0xFF     // per slot vector (0x10 bytes each, or 4 for the +30 words)
-#define MAX_BUILDINGS 16384
 #define MAX_WORDS 60
 #define NAME_AT 0x114        // a building's name (0x40 characters): text, never heap links
 #define NAME_END (0x114 + 0x80)
@@ -155,11 +155,8 @@ static bool TakeSnapshot()
 {
     g_ranges.clear();
     g_bytes.clear();
-    U64 v[2] = {};
-    if (!Copy(v, World() + BUILDINGS_OFFSET, 16) || !v[0] || v[1] < v[0] || (v[1] - v[0]) / 8 > MAX_BUILDINGS) return true;
-    size_t n = (size_t)((v[1] - v[0]) / 8);
-    std::vector<U64> list(n);
-    if (n && !Copy(list.data(), (const void*)v[0], n * 8)) return true;
+    std::vector<U64> list;
+    if (!SwitchTargets::Collect(World(), BUILDINGS_OFFSET, SwitchTargets::Kind::Buildings, Copy, list)) return true;
     for (U64 b : list) {
         if (!b) continue;
         Add(b, KIND_BUILDING, 0, b, BUILDING_BYTES, 0);
