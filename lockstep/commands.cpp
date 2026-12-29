@@ -1067,7 +1067,7 @@ static bool ApplyGameRules(const void* data, size_t size)
 
 void Commands_Collect()
 {
-    WorldWorkers_Collect(); // also releases the session's value outside a session
+    WorldWorkers_Collect();
     BuildModes_Collect();
     if (!g_capturing) return;
     Commands_GuardSettings();
@@ -1138,6 +1138,7 @@ void Commands_SetSession(int role)
     g_seq = 0;
     g_session = role;
     Rename_ResetCities();
+    WorldWorkers_SetActive(role != COMMANDS_OFF);
     g_capturing = role != COMMANDS_OFF;
     Logf("republicmp  LOCKSTEP: commands %s", role == COMMANDS_HOST ? "ordered here (host)"
                                               : role == COMMANDS_PLAYER ? "ordered by the host" : "off");
@@ -1178,6 +1179,7 @@ void Commands_ProbeRun(int run, bool record)
     g_outbox.clear();
     Unlock();
     g_replaying = record && run == 1;
+    WorldWorkers_SetActive(record);
     g_capturing = record && run == 0;
     if (run == 0) {
         g_record.clear();
@@ -1193,6 +1195,7 @@ void Commands_ProbeRun(int run, bool record)
 
 void Commands_ProbeEnd(size_t* recorded, size_t* replayed)
 {
+    WorldWorkers_SetActive(false);
     g_capturing = false;
     g_replaying = false;
     if (recorded) *recorded = g_record.size();
