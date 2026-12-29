@@ -528,9 +528,8 @@ static bool g_frameStep = false, g_frameEarly = false, g_frameFault = false, g_h
 static bool g_framesReady = false, g_paused = false, g_buttonsArmed = false;
 static int g_tickSpeed = 1, g_requestedSpeed = 1;
 // Lockstep tick speeds: 1 normal, 2 fast, 3 Hyper, 4 Plaid (the last two only on
-// top of fast, as in the game). The host's boost is its own keys or the player's
-// request (a speed request of 10 + boost); the grant carries the tick speed.
-static int g_remoteBoost = 0, g_sentBoost = 0;
+// top of fast, as in the game). The strongest held boost wins, including the
+// host's own keys. The grant carries the tick speed.
 
 // This PC's boost from the same inputs the main loop reads: 0 none, 1 Hyper, 2 Plaid.
 static int LocalBoost()
@@ -1055,7 +1054,6 @@ void Determinism_ToolScopeEnd()
 bool Determinism_BeginSession(bool host)
 {
     if (!g_framesReady || g_probeBusy) return false;
-    g_remoteBoost = g_sentBoost = 0;
     g_sessionHost = host;
     g_sessionRunning = false;
     g_sessionArmed = true;
@@ -1564,17 +1562,12 @@ static void SessionAdmission(BYTE* timer)
             g_frameStep = true;
             g_tickSpeed = speed < 1 ? 1 : speed > 4 ? 4 : speed;
         }
-        int boost = LocalBoost();
-        if (boost != g_sentBoost) {
-            LockstepNet_SendSpeed(10 + boost);
-            g_sentBoost = boost;
-        }
+        LockstepNet_UpdateBoost(LocalBoost());
         return;
     }
     if (LockstepNet_TakePauseToggles() & 1) g_paused = !g_paused;
     int wanted = LockstepNet_TakeSpeedRequest();
-    if (wanted >= 10) g_remoteBoost = wanted - 10 > 2 ? 2 : wanted - 10;
-    else if (wanted > 0) g_requestedSpeed = wanted > 1 ? 2 : 1;
+    if (wanted) g_requestedSpeed = wanted;
     static int s_sentPaused = -1, s_sentSpeed = -1;
     if ((int)g_paused != s_sentPaused || g_requestedSpeed != s_sentSpeed) {
         LockstepNet_SendState(g_paused, g_requestedSpeed);
@@ -1587,8 +1580,8 @@ static void SessionAdmission(BYTE* timer)
     if (!hold && !g_frameFault && g_tickDebt >= 1.0 && LockstepNet_MayRun(g_stepCount + 1)) {
         g_frameStep = true;
         g_tickDebt -= 1.0;
-        int boost = LocalBoost() > g_remoteBoost ? LocalBoost() : g_remoteBoost;
-        g_tickSpeed = g_requestedSpeed > 1 ? 2 + boost : 1;
+        int local = LocalBoost(), remote = LockstepNet_RemoteBoost();
+        g_tickSpeed = g_requestedSpeed > 1 ? 2 + (local > remote ? local : remote) : 1;
         LockstepNet_Grant(g_stepCount + 1, g_tickSpeed);
     }
 }
