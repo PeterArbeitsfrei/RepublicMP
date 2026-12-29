@@ -14,6 +14,8 @@
 // sync carries with its own follow-up steps (lockstep/building_settings) are left
 // to it, heap addresses are not carried, and words the interface changes
 // without a click are learned from sampled frames and left out.
+// A building sign is sent as a whole UTF-16 string. Applying it queues
+// a local redraw on each PC (see building_sign.h).
 #pragma once
 
 #include "host.h"

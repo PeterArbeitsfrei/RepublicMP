@@ -299,6 +299,7 @@
     <ClInclude Include="lockstep\game_calls.h" />
     <ClInclude Include="lockstep\line_accept.h" />
     <ClInclude Include="lockstep\vehicle_switches.h" />
+    <ClInclude Include="lockstep\building_sign.h" />
     <ClInclude Include="lockstep\building_switches.h" />
     <ClInclude Include="lockstep\brush_tools.h" />
     <ClInclude Include="lockstep\immigrant_invite.h" />
