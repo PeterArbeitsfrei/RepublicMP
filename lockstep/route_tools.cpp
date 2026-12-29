@@ -139,7 +139,7 @@ static const char* KindText(unsigned kind)
     case ROUTE_VEHICLE_STOP: return "a vehicle's stop";
     case ROUTE_LINE_STOP: return "a line's stop";
     case ROUTE_LINE_COPY: return "a vehicle on a line";
-    case ROUTE_DEPOT: return "vehicles sent to a depot";
+    case ROUTE_DEPOT: return "depot order";
     }
     return "?";
 }
@@ -429,8 +429,42 @@ static const char* ApplyLineCopy(const RouteMsg& m, int* result)
     return nullptr;
 }
 
+// "Sent" counts completed send or reroute calls, not arrivals. The game
+// also records a destination for some vehicles without a current route.
+struct DepotReport {
+    enum Reason {
+        BatchType, Unusable, Incompatible, SlotCheck, LinkedLimit, Registered,
+        NoBerth, BerthSize, Depot2B, AircraftState, DestinationOnly, Reasons
+    };
+    unsigned sent, count[Reasons];
+
+    bool Report(const DepotMsg& m, const char* why) const
+    {
+        static const char* const names[] = {
+            "batch type", "unusable", "incompatible type", "slot check failed", "linked limit",
+            "already registered", "no berth", "berth size", "depot 0x2B restriction", "aircraft state",
+            "destination only (no current route)"
+        };
+        static_assert(_countof(names) == Reasons);
+        char detail[512] = "";
+        size_t used = 0;
+        for (unsigned i = 0; i < Reasons; ++i)
+            if (count[i]) used += sprintf_s(detail + used, sizeof(detail) - used, ", %s=%u", names[i], count[i]);
+        const char* status = why;
+        if (!status) {
+            if (!sent && !count[DestinationOnly]) status = "no action";
+            else if (sent == m.count) status = "orders sent";
+            else if (count[DestinationOnly] == m.count) status = "destination recorded";
+            else status = "partial";
+        }
+        Logf("republicmp  ROUTE: %s #%u (%u listed, %u sent%s): %s", KindText(ROUTE_DEPOT), m.depot.check,
+             m.count, sent, detail, status);
+        return !why && (sent || count[DestinationOnly]);
+    }
+};
+
 // The depot tool's sending steps (2b380b..2b3a63), last listed vehicle first.
-static const char* ApplyDepot(const DepotMsg& m, unsigned* sent)
+static const char* ApplyDepot(const DepotMsg& m, DepotReport& report)
 {
     typedef unsigned char (*UnusableFn)(U64 vehicle);
     typedef unsigned char (*DepotTypeFn)(U64 world, U64 depot, U64 type, U64, U64);
@@ -451,42 +485,73 @@ static const char* ApplyDepot(const DepotMsg& m, unsigned* sent)
     for (unsigned i = 0; i < m.count; i++)
         if (!(list[i] = Ref_VehicleAt(m.vehicles[i]))) return "a vehicle is gone";
         else if (!Commands_VehicleInArea(list[i])) return "a vehicle is outside the player's area";
-    *sent = 0;
     __try {
         for (unsigned k = m.count; k-- > 0;) {
             U64 v = list[k];
             U64 type = Q(v + 0x1708);
-            if (m.count > 1 && *(unsigned*)(type + 0x294) != 1) continue;
-            if (((UnusableFn)(g_exeBase + 0x68B2B0))(v)) continue;
-            if (!((DepotTypeFn)(g_exeBase + 0x3E2900))(world, depot, type, 0, 0) ||
-                !((DepotTypeFn)(g_exeBase + 0x3E3F40))(world, depot, type, 0, 0))
+            if (m.count > 1 && *(unsigned*)(type + 0x294) != 1) {
+                ++report.count[DepotReport::BatchType];
                 continue;
+            }
+            if (((UnusableFn)(g_exeBase + 0x68B2B0))(v)) {
+                ++report.count[DepotReport::Unusable];
+                continue;
+            }
+            if (!((DepotTypeFn)(g_exeBase + 0x3E2900))(world, depot, type, 0, 0)) {
+                ++report.count[DepotReport::Incompatible];
+                continue;
+            }
+            if (!((DepotTypeFn)(g_exeBase + 0x3E3F40))(world, depot, type, 0, 0)) {
+                ++report.count[DepotReport::SlotCheck];
+                continue;
+            }
             if (*(BYTE*)(Q(v + 0x1710) + 0x25C)) {
                 float load = *(float*)(type + 0x7A78);
                 for (U64 at = Q(v + 0x3A0); at < Q(v + 0x3A8); at += 8) load += *(float*)(Q(Q(at) + 0x1708) + 0x7A78);
-                if (((LinkedFn)(g_exeBase + 0x3BB640))(0, depot, v, 0) && load > *(float*)(Q(depot + 0x318) + 0x9E4))
+                if (((LinkedFn)(g_exeBase + 0x3BB640))(0, depot, v, 0) && load > *(float*)(Q(depot + 0x318) + 0x9E4)) {
+                    ++report.count[DepotReport::LinkedLimit];
                     continue;
+                }
             }
-            if (Q(v + 0x4F8) == depot) continue;
+            if (Q(v + 0x4F8) == depot) {
+                ++report.count[DepotReport::Registered];
+                continue;
+            }
             if (!Q(depot + 0x5D0) && *(unsigned*)(type + 0x294) == 6) {
                 int slot = ((SlotFn)(g_exeBase + 0x3A38F0))(0, depot);
-                if (slot < 0 || !((SlotFitsFn)(g_exeBase + 0x3A3830))(0, *(float*)(type + 0x7A78), depot, slot)) continue;
+                if (slot < 0) {
+                    ++report.count[DepotReport::NoBerth];
+                    continue;
+                }
+                if (!((SlotFitsFn)(g_exeBase + 0x3A3830))(0, *(float*)(type + 0x7A78), depot, slot)) {
+                    ++report.count[DepotReport::BerthSize];
+                    continue;
+                }
             }
             U64 dt = Q(depot + 0x318);
-            if (dt && *(unsigned*)(dt + 0x360) == 0x2B && Q(v + 0x490) != Q(v + 0x488)) continue;
-            if (*(unsigned*)(type + 0x294) == 8 && Q(v + 0xC80)) continue;
+            if (dt && *(unsigned*)(dt + 0x360) == 0x2B && Q(v + 0x490) != Q(v + 0x488)) {
+                ++report.count[DepotReport::Depot2B];
+                continue;
+            }
+            if (*(unsigned*)(type + 0x294) == 8 && Q(v + 0xC80)) {
+                ++report.count[DepotReport::AircraftState];
+                continue;
+            }
             if (*(unsigned*)(type + 0x294) == 0xA && *(unsigned*)(v + 0x1A04) == 3) ((UnloadFn)(g_exeBase + 0x6DE260))(v);
             if (Q(v + 0x4F8) && !((AtHomeFn)(g_exeBase + 0x1AA540))(0, v)) {
                 *(U64*)(v + 0x600) = depot;
                 U64 route = Q(v + 0x1AD0);
-                if (!route) continue;
+                if (!route) {
+                    ++report.count[DepotReport::DestinationOnly];
+                    continue;
+                }
                 ((RouteFn)(g_exeBase + 0x1AE130))(world, route, v, 0);
             } else {
                 ((SendFn)(g_exeBase + 0x6B7070))(v, depot);
                 int a = -1, c = -1;
                 ((SendResultFn)(g_exeBase + 0x6B7420))(v, depot, &a, &c);
             }
-            ++*sent;
+            ++report.sent;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return "the steps faulted";
@@ -500,10 +565,9 @@ bool RouteTools_ApplyCommand(const void* data, size_t size)
     if (size == sizeof(DepotMsg) && *(const unsigned*)data == ROUTE_DEPOT) {
         DepotMsg d;
         memcpy(&d, data, sizeof(d));
-        unsigned sent = 0;
-        const char* why = ApplyDepot(d, &sent);
-        Logf("republicmp  ROUTE: %s (%u listed, %u sent): %s", KindText(ROUTE_DEPOT), d.count, sent, why ? why : "done");
-        return why == nullptr;
+        DepotReport report = {};
+        const char* why = ApplyDepot(d, report);
+        return report.Report(d, why);
     }
     if (size != sizeof(RouteMsg)) return false;
     RouteMsg m;
