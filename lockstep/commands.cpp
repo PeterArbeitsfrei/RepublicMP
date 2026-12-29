@@ -5,6 +5,7 @@
 #include "wallets.h"
 #include "../determinism/determinism.h"
 #include "../world/networks.h"
+#include "../world/view_list_scope.h"
 #include "../world/buildings.h"
 #include "../world/menus_closed.h"
 #include "../world/local_builds.h"
@@ -107,6 +108,18 @@ struct Command {
 static CRITICAL_SECTION g_commandsLock;
 static bool g_commandsLockReady = false;
 static std::vector<Command> g_outbox;    // captured, not yet given a boundary
+// On a renderer stall retain the unconsumed suffix, ahead of new input.
+static std::vector<Command> g_due;
+static size_t g_dueAt = 0;
+static bool g_waitingForWorld = false;
+
+static void ResetReplay()
+{
+    g_due.clear();
+    g_dueAt = 0;
+    g_waitingForWorld = false;
+    g_constructionReplay = {};
+}
 static std::vector<Command> g_record;    // probe run 1: made, in order
 static size_t g_replayAt = 0;            // probe run 2: next recorded command
 static size_t g_replayed = 0;
@@ -544,6 +557,7 @@ static bool ApplySpawnBuilding(const BuildingMsg& m)
 
 bool Commands_SpawnBuildingNow(const BuildingMsg& m)
 {
+    if (!Commands_Applying()) g_constructionReplay.BeginAttempt();
     bool ok = ApplySpawnBuilding(m);
     if (g_spawned) g_spawned(ok);
     return ok;
@@ -571,11 +585,11 @@ static bool ApplyKind(const Command& c)
     case LS_CMD_NET_DEMOLISH:
         if (n == sizeof(NetDemolishMsg)) {
             ok = Networks_ApplyCommandDemolish(*(const NetDemolishMsg*)p);
-            LocalBuilds_DemolishMade(*(const NetDemolishMsg*)p);
+            if (!g_constructionReplay.Failed()) LocalBuilds_DemolishMade(*(const NetDemolishMsg*)p);
         } else if (n == sizeof(NetDemolishHoverMsg)) {
             const NetDemolishHoverMsg& h = *(const NetDemolishHoverMsg*)p;
             ok = Networks_ApplyCommandDemolishHover(h);
-            LocalBuilds_DemolishMade(h.m, &h.hover);
+            if (!g_constructionReplay.Failed()) LocalBuilds_DemolishMade(h.m, &h.hover);
         }
         break;
     case LS_CMD_PLACE:
@@ -586,7 +600,7 @@ static bool ApplyKind(const Command& c)
         break;
     case LS_CMD_SPAWN_BUILDING:
         if (n == sizeof(BuildingMsg) && c.player == 0) ok = ApplySpawnBuilding(*(const BuildingMsg*)p);
-        if (g_spawned) g_spawned(ok);
+        if (g_spawned && !g_constructionReplay.Failed()) g_spawned(ok);
         break;
     case LS_CMD_SETTING:
         if (n == sizeof(BuildingSettingMsg)) ok = BuildingSettings_ApplyCommand(*(const BuildingSettingMsg*)p);
@@ -716,14 +730,15 @@ static bool ApplyKind(const Command& c)
     return ok;
 }
 
-// Makes one command through the module of its kind. A payload whose size does
-// not match the kind's message refuses it.
-static void Apply(const Command& c)
+// True consumes the command (including a normal engine refusal). False
+// holds this boundary: no grant, sequence advance or broadcast yet.
+static bool Apply(const Command& c)
 {
+    g_constructionReplay.BeginAttempt();
     if (g_areaRule && !InArea(c.kind, c.player, c.data.data(), c.data.size())) {
         Logf("republicmp  LOCKSTEP: #%u %s of player %d after tick %llu - refused: outside their area", c.seq,
              KindName(c.kind), c.player, c.afterTick);
-        return;
+        return true;
     }
     std::vector<StorageRecord> recipes;
     bool recipeAudit = false;
@@ -772,16 +787,28 @@ static void Apply(const Command& c)
     double paidRub = *Rubles() - rubBefore, paidUsd = *Dollars() - usdBefore;
     Wallets_CommandEnd();
     BuildModes_CommandEnd();
+    auto result = g_constructionReplay.Finish(GetTickCount64());
+    if (result != ConstructionReplay::Done) {
+        Logf("republicmp  LOCKSTEP: #%u %s after tick %llu - no shared view, %s", c.seq, KindName(c.kind), c.afterTick,
+             result == ConstructionReplay::Retry ? "holding this boundary" : "world recovery required");
+        if (result == ConstructionReplay::Resync && g_session != COMMANDS_OFF) {
+            g_waitingForWorld = true;
+            LockstepNet_RequestWorld();
+        }
+        return false;
+    }
     char money[96] = "";
     if (paidRub != 0.0 || paidUsd != 0.0)
         sprintf_s(money, " (money %+.4f rubles %+.4f dollars)", paidRub, paidUsd);
     if (!Frequent(c.kind) || !ok || (money[0] && Determinism_GetMoneyTrace()))
         Logf("republicmp  LOCKSTEP: #%u %s after tick %llu - %s%s", c.seq, KindName(c.kind), c.afterTick,
              ok ? "made" : "not made", money);
+    return true;
 }
 
 bool Commands_Due(unsigned long long completed)
 {
+    if (g_waitingForWorld || g_dueAt < g_due.size()) return true;
     if (g_session == COMMANDS_PLAYER && g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed)
         return true;
     if (g_replaying) return g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed;
@@ -803,7 +830,7 @@ bool Commands_ApplyingRemote()
 
 // Player: its own actions go to the host; what the host made after this
 // tick is made here now (TCP brought it before the grant of the next tick).
-static void PlayerBoundary(unsigned long long completed)
+static bool PlayerBoundary(unsigned long long completed)
 {
     std::vector<Command> mine;
     Lock();
@@ -811,53 +838,59 @@ static void PlayerBoundary(unsigned long long completed)
     Unlock();
     for (const Command& c : mine) LockstepNet_SendCommand(c.kind, 0, 0, c.data.data(), c.data.size());
     while (g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed) {
-        const Command& c = g_record[g_replayAt++];
+        const Command& c = g_record[g_replayAt];
         if (c.afterTick < completed)
             Logf("republicmp  LOCKSTEP: #%u was made by the host after tick %llu, here after %llu - the games will differ",
                  c.seq, c.afterTick, completed);
-        Apply(c);
+        if (!Apply(c)) return false;
+        ++g_replayAt;
     }
     if (g_replayAt > 256) {
         g_record.erase(g_record.begin(), g_record.begin() + g_replayAt);
         g_replayAt = 0;
     }
+    return true;
 }
 
-void Commands_Boundary(unsigned long long completed)
+bool Commands_Boundary(unsigned long long completed)
 {
+    if (g_waitingForWorld) return false;
     // Loading the shared world enables capture before the lockstep sockets
     // are ready. Applying here earlier loses commands: the host changes its
     // world and broadcasts to nobody; the player drains requests into no link.
     // Keep both queues intact until the transport has finished its setup.
-    if ((g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) && !LockstepNet_CommandsReady()) return;
+    if ((g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) && !LockstepNet_CommandsReady()) return false;
     if (g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) Rename_LogCities();
-    if (g_session == COMMANDS_PLAYER) {
-        PlayerBoundary(completed);
-        return;
-    }
+    if (g_session == COMMANDS_PLAYER) return PlayerBoundary(completed);
     if (g_replaying) {
         while (g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed) {
-            const Command& c = g_record[g_replayAt++];
+            const Command& c = g_record[g_replayAt];
             if (c.afterTick < completed)
                 Logf("republicmp  LOCKSTEP: #%u was recorded after tick %llu, made after %llu - the runs cannot match",
                      c.seq, c.afterTick, completed);
-            Apply(c);
+            if (!Apply(c)) return false;
+            ++g_replayAt;
             g_replayed++;
         }
-        return;
+        return true;
     }
-    if (g_session == COMMANDS_HOST) Rename_ShareNewCities();
-    std::vector<Command> due;
-    Lock();
-    due.swap(g_outbox);
-    Unlock();
-    for (Command& c : due) {
+    if (g_due.empty()) {
+        if (g_session == COMMANDS_HOST) Rename_ShareNewCities();
+        CommandsLockScope lock;
+        g_due.swap(g_outbox);
+    }
+    for (; g_dueAt < g_due.size(); ++g_dueAt) {
+        Command& c = g_due[g_dueAt];
         c.afterTick = completed;
-        c.seq = ++g_seq;
-        Apply(c);
+        c.seq = g_seq + 1;
+        if (!Apply(c)) return false;
+        ++g_seq;
         if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(c.kind, c.afterTick, c.player, c.data.data(), c.data.size());
         else if (g_capturing) g_record.push_back(std::move(c));
     }
+    g_due.clear();
+    g_dueAt = 0;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,6 +1161,7 @@ void Commands_LateEnd()
 
 void Commands_SetSession(int role)
 {
+    ResetReplay();
     g_haveFrameRecord = false;
     Lock();
     g_outbox.clear();
@@ -1173,6 +1207,7 @@ void Commands_Receive(int kind, int player, unsigned long long afterTick, const 
 
 void Commands_ProbeRun(int run, bool record)
 {
+    ResetReplay();
     g_haveFrameRecord = false;
     Lock();
     g_outbox.clear();
@@ -1193,6 +1228,7 @@ void Commands_ProbeRun(int run, bool record)
 
 void Commands_ProbeEnd(size_t* recorded, size_t* replayed)
 {
+    ResetReplay();
     g_capturing = false;
     g_replaying = false;
     if (recorded) *recorded = g_record.size();

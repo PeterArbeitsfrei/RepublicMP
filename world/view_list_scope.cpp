@@ -42,6 +42,7 @@ struct NetScope {
 static NetScope g_nets[NET_CATEGORY_COUNT];
 static int g_netCount = 0;
 static int g_depth = 0;
+ConstructionReplay g_constructionReplay;
 static CRITICAL_SECTION* g_rendererLock = nullptr;
 static std::vector<__int64> g_whole; // scratch: a committed vector, sorted
 
@@ -129,14 +130,16 @@ static bool ReadHeader(__int64 header, __int64* b, __int64* e, __int64* c)
 
 // End first, so a reader between the writes sees an empty list, never a
 // begin past its end.
-static void WriteHeader(__int64 header, __int64 b, __int64 e, __int64 c)
+static bool WriteHeader(__int64 header, __int64 b, __int64 e, __int64 c)
 {
     __try {
         *(volatile __int64*)(header + 8) = *(volatile __int64*)header;
         *(volatile __int64*)header = b;
         *(volatile __int64*)(header + 16) = c;
         *(volatile __int64*)(header + 8) = e;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -178,10 +181,30 @@ static long long FilterOwn(__int64 begin, __int64 end)
 // The committed edges at Begin, sorted (no SEH here: the vector's iterators unwind).
 static bool KeepBefore(NetScope& n, __int64 network, long long whole)
 {
-    n.before.resize((size_t)whole);
+    try {
+        n.before.resize((size_t)whole);
+    } catch (...) {
+        return false;
+    }
     if (whole && !CopyWhole(network, n.before.data(), whole)) return false;
     std::sort(n.before.begin(), n.before.end());
     return true;
+}
+
+// Preparation failed before any engine call. Leave even the local preview
+// entries intact, and avoid allocating more memory on an allocation failure.
+static void UndoPreparation()
+{
+    ReleaseFn release = (ReleaseFn)(g_exeBase + GAME_RELEASE_RVA);
+    while (g_netCount) {
+        NetScope& n = g_nets[--g_netCount];
+        while (n.swapped) {
+            ListSwap& s = n.lists[--n.swapped];
+            if (WriteHeader(s.header, s.begin, s.end, s.cap))
+                release((void*)s.buf, s.bufCount, 8);
+        }
+        n.before.clear();
+    }
 }
 
 static void RestoreAll()
@@ -225,7 +248,10 @@ static void RestoreAll()
                 if (!added.empty()) memcpy((void*)(s.begin + kept * 8), added.data(), added.size() * 8);
                 kept = total;
             }
-            WriteHeader(s.header, s.begin, s.begin + kept * 8, s.cap);
+            if (!WriteHeader(s.header, s.begin, s.begin + kept * 8, s.cap)) {
+                g_constructionReplay.Fail();
+                continue;
+            }
             // The buffer the list had in the scope: ours, or one the game
             // grew it into (then ours is already released). An unreadable
             // header leaks it rather than risk a double release.
@@ -240,13 +266,14 @@ static void RestoreAll()
 
 bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ)
 {
+    if (g_constructionReplay.Failed()) return false;
     if (g_depth > 0) {
         g_depth++;
         return true;
     }
     if (!g_exeBase || !TakeLock()) {
-        Logf("republicmp  VIEW LIST: the renderer's lock was not free in %d ms - this command reads this PC's camera", LOCK_WAIT_MS);
-        return false;
+        Logf("republicmp  VIEW LIST: renderer unavailable after %d ms - tool not run", LOCK_WAIT_MS);
+        return g_constructionReplay.Fail();
     }
     float box[4] = { minX, minZ, maxX, maxZ };
     AllocateFn allocate = (AllocateFn)(g_exeBase + GAME_ALLOCATE_RVA);
@@ -260,7 +287,8 @@ bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ)
         __try {
             network = info ? *(__int64*)(world + info->managerOffset) : 0;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            network = 0;
+            ok = false;
+            break;
         }
         if (!network) continue;
         long long whole = WholeCount(network);
@@ -285,18 +313,22 @@ bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ)
                 ok = false;
                 break;
             }
-            WriteHeader(s.header, s.buf, s.buf + sel * 8, s.buf + (__int64)s.bufCount * 8);
             n.swapped++;
+            if (!WriteHeader(s.header, s.buf, s.buf + sel * 8, s.buf + (__int64)s.bufCount * 8)) {
+                ok = false;
+                break;
+            }
         }
     }
     if (!ok) {
-        RestoreAll();
+        UndoPreparation();
         LeaveCriticalSection(g_rendererLock);
         g_rendererLock = nullptr;
-        Logf("republicmp  VIEW LIST: the lists could not be set - this command reads this PC's camera");
-        return false;
+        Logf("republicmp  VIEW LIST: the lists could not be set - tool not run");
+        return g_constructionReplay.Fail();
     }
     g_depth = 1;
+    g_constructionReplay.Opened();
     return true;
 }
 
@@ -304,7 +336,11 @@ void ViewListScope_End()
 {
     if (g_depth <= 0) return;
     if (--g_depth > 0) return;
-    RestoreAll();
-    if (g_rendererLock) LeaveCriticalSection(g_rendererLock);
-    g_rendererLock = nullptr;
+    __try {
+        RestoreAll();
+    } __finally {
+        if (AbnormalTermination()) g_constructionReplay.Fail();
+        if (g_rendererLock) LeaveCriticalSection(g_rendererLock);
+        g_rendererLock = nullptr;
+    }
 }

@@ -393,6 +393,7 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
     BYTE ownFlag = w[FLAG_OFFSET], ownPress = g_exeBase[PRESS_RVA], menus[3];
     for (int i = 0; i < 3; i++) menus[i] = w[kMenus[i]];
     bool scoped = ViewListScope_Begin(cx - SCOPE_RADIUS, cz - SCOPE_RADIUS, cx + SCOPE_RADIUS, cz + SCOPE_RADIUS);
+    if (!scoped) return false;
     bool ok = RunReplay(world, m, pick, record);
     // Put back whether the tool finished or faulted.
     g_exeBase[PRESS_RVA] = ownPress;
@@ -400,7 +401,7 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
     w[FLAG_OFFSET] = ownFlag;
     *(U64*)(world + SELECTED_OFFSET) = ownTool;
     WritePick(world, own);
-    if (scoped) ViewListScope_End();
+    ViewListScope_End();
     __try {
         Counts(network, &nodesAfter, &edgesAfter);
     } __except (EXCEPTION_EXECUTE_HANDLER) {

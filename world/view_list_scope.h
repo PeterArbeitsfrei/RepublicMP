@@ -25,11 +25,15 @@
 #pragma once
 
 #include "host.h"
+#include "construction_replay.h"
 
 void ViewListScope_Bind(const ModHost* host);
 
+// Game thread. Cleared on a session change, shared by the pieces of a command.
+extern ConstructionReplay g_constructionReplay;
+
 // XZ box. Returns true if the lists were replaced (call ViewListScope_End);
-// false leaves everything native (no lock, lists unreadable). Nested calls
+// false means the caller must stop before invoking the tool. Nested calls
 // count up and keep the outer box.
 bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ);
 void ViewListScope_End();

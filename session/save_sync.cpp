@@ -309,7 +309,7 @@ static const char* MonitorLockstep(bool client)
         // In lockstep the games match or not: a re-sync comes on request, or a set time after a desync.
         int delay = g_desyncResyncSeconds;
         bool onDesync = desync[0] && delay >= 0 && now - g_desyncSince >= (ULONGLONG)delay * 1000;
-        if (!client && (g_resyncRequested || onDesync)) {
+        if (!client && (g_resyncRequested || onDesync || LockstepNet_TakeResync())) {
             g_resyncRequested = false;
             SaveStatus(onDesync ? "[HOST] the games differ - re-syncing" : "[HOST] re-syncing");
             LockstepNet_SendResync();
@@ -1111,7 +1111,7 @@ static const char* MonitorLockstepHost(std::vector<Joiner>& batch)
         // The games match or not: a re-sync comes on request, or a set time after a desync.
         int delay = g_desyncResyncSeconds;
         bool onDesync = desync[0] && delay >= 0 && now - g_desyncSince >= (ULONGLONG)delay * 1000;
-        if (g_resyncRequested || onDesync) {
+        if (g_resyncRequested || onDesync || LockstepNet_TakeResync()) {
             g_resyncRequested = false;
             SaveStatus(onDesync ? "[HOST] the games differ - re-syncing" : "[HOST] re-syncing");
             return kResyncReason;

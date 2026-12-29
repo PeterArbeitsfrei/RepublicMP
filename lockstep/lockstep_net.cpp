@@ -39,7 +39,7 @@ enum LockstepMsgType {
     LS_CMDS = 3,  // host -> player: LsCommandHead + payload
     LS_ACK = 4,   // player -> host: unsigned long long completed
     LS_HASH = 5,  // player -> host: LsHash
-    LS_RESYNC = 6, // host -> player: the world is sent again (no payload)
+    LS_RESYNC = 6, // host announces a reload, player requests one (no payload)
     LS_PAUSE = 7, // player -> host: a pause toggle
     LS_SPEED = 8, // player -> host: int speed
     LS_STATE = 9, // host -> player: LsState
@@ -505,7 +505,7 @@ static void ReceiveLoop(int index)
         }
         // Noted here, not in the game thread's poll: the host closes the
         // connection right after it.
-        if (h.type == LS_RESYNC) {
+        if (h.type == LS_RESYNC && h.size == 0) {
             g_resyncReceived = true;
             continue;
         }
@@ -1165,6 +1165,14 @@ ULONGLONG LockstepNet_MsSinceReceived()
 void LockstepNet_SendResync()
 {
     Broadcast(LS_RESYNC, nullptr, 0);
+}
+
+void LockstepNet_RequestWorld()
+{
+    // The session thread consumes the request even if the command ran
+    // just before the host entered its in-game loop.
+    if (g_isHost) g_resyncReceived = true;
+    else Send(g_peers[0], LS_RESYNC, nullptr, 0);
 }
 
 bool LockstepNet_TakeResync()

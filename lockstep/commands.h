@@ -196,7 +196,8 @@ void Commands_CheckMoney(const char* where);
 
 // Main thread, at the start of a frame, with `completed` ticks run: queued
 // actions get this boundary, and every command due here is made.
-void Commands_Boundary(unsigned long long completed);
+// False holds the tick until the pending command can be replayed.
+bool Commands_Boundary(unsigned long long completed);
 // True when Commands_Boundary has something to make at `completed`.
 bool Commands_Due(unsigned long long completed);
 // True while a command is being made (its replay runs).
