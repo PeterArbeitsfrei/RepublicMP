@@ -347,13 +347,14 @@ bool JoinTool_ApplyCommand(const void* data, size_t size)
     // Only the edges at the node in every network's visible lists, alike on every PC.
     bool scoped = ViewListScope_Begin(m.point[0] - SCOPE_RADIUS, m.point[2] - SCOPE_RADIUS, m.point[0] + SCOPE_RADIUS,
                                       m.point[2] + SCOPE_RADIUS);
+    if (!scoped) return false;
     bool ok = RunJoin(world, m.point);
     int cleared = 0;
     __try {
         cleared = WriteOwn(world, own);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    if (scoped) ViewListScope_End();
+    ViewListScope_End();
     Counts(network, &nodesAfter, &edgesAfter);
     bool joined = ok && edgesAfter < edges;
     Logf("republicmp  JOIN: node #%u of network %u at (%.2f,%.2f,%.2f): %s - nodes %u -> %u, edges %u -> %u%s", m.node,

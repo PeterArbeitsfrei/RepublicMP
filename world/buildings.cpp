@@ -497,7 +497,7 @@ static void FinishPlaced(__int64 world, BYTE* building, float x, float z)
 // connection at all, as in the base game (each of its connection passes first
 // asks the binding BUILDING_SLOW_ROTATE).
 
-bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
+static bool ApplyPlacementWithView(const BuildingMsg& msg)
 {
     __int64 thisPtr = GetPlacementManagerThisPtr();
     bool placed = false;
@@ -550,9 +550,6 @@ bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
             // The access road's planner reads what this PC's mouse hovers (the clicking PC's road under
             // the cursor, the other PC's whatever it points at): one PC laid two pieces, the other one.
             Networks_ClearHover();
-            // The same "camera-visible" edges on every PC (view_list_scope.h).
-            bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
-                                              msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
             LocalBuilds_BeginBuildingPlacement();
             // The clicking PC's Ctrl (the tool reads it as the slow-rotate binding) leaves
             // out every automatic connection; the buildings to connect to are the same here.
@@ -586,7 +583,6 @@ bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
                 NearBuildingsEnd();
                 InputBlock_HoldInNeutral(nullptr);
                 LocalBuilds_EndBuildingPlacement();
-                if (scoped) ViewListScope_End();
             }
             char modeText[96];
             char made[1400];
@@ -618,6 +614,18 @@ bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
         Logf("republicmp  BUILDINGS: <exception making a placement command>");
     }
     return placed;
+}
+
+bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
+{
+    // Acquire the shared list before changing any local tool state.
+    if (!ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
+                             msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN)) return false;
+    __try {
+        return ApplyPlacementWithView(msg);
+    } __finally {
+        ViewListScope_End();
+    }
 }
 
 // ---------------------------------------------------------------------------

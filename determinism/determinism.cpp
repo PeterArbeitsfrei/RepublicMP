@@ -1161,9 +1161,9 @@ void Determinism_UiSpeedEnd()
 // frames did meanwhile. They also arrive on held frames, so the timer reads
 // the same for them either way: the fixed rate and the paused byte, as on a
 // held frame (Esc menu byte cleared), put back after.
-static void MakeCommands(unsigned long long completed)
+static bool MakeCommands(unsigned long long completed)
 {
-    if (!Commands_Due(completed)) return;
+    if (!Commands_Due(completed)) return true;
     unsigned* timer = (unsigned*)(g_exeBase + GAME_TIMER_RVA);
     unsigned saved[4];
     memcpy(saved, timer, sizeof(saved));
@@ -1171,8 +1171,9 @@ static void MakeCommands(unsigned long long completed)
     *(float*)&timer[1] = DETERMINISM_FIXED_FPS;
     timer[2] = (unsigned)(int)DETERMINISM_FIXED_FPS;
     timer[3] = (saved[3] & 0xFFFF0000u) | 1u;
-    Commands_Boundary(completed);
+    bool ready = Commands_Boundary(completed);
     memcpy(timer, saved, sizeof(saved));
+    return ready;
 }
 
 static void ProbeAdmission(BYTE* timer);
@@ -1490,7 +1491,7 @@ void Determinism_BeforePrepare()
     g_frameStep = g_frameEarly = false;
     if (g_probeState == PROBE_RUNNING) {
         Commands_Collect();
-        MakeCommands(g_runStep);
+        if (!MakeCommands(g_runStep)) g_frameFault = true; // a probe cannot recover a partial command
     }
     BYTE* timer = g_exeBase + GAME_TIMER_RVA;
     if (g_sessionRunning) SessionAdmission(timer);
@@ -1544,11 +1545,12 @@ static void SessionAdmission(BYTE* timer)
 {
     LockstepNet_Poll();
     Commands_Collect();
-    MakeCommands(g_stepCount);
+    bool ready = MakeCommands(g_stepCount);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     double elapsed = g_frameFrequency.QuadPart ? double(now.QuadPart - g_frameClock.QuadPart) / g_frameFrequency.QuadPart : 0;
     g_frameClock = now;
+    if (!ready || !LockstepNet_CommandsReady()) return;
     if (!g_sessionHost) {
         // The Esc menu sets the timer's menu byte (timer+13), which the tick
         // would run with; the player waits instead, and the host stops

@@ -166,7 +166,7 @@ bool SquareTool_ApplyCommand(const void* data, size_t size)
     float reach = sqrtf(dx * dx + dz * dz) * 0.5f + SCOPE_MARGIN;
     bool scoped = ViewListScope_Begin(mx - reach, mz - reach, mx + reach, mz + reach);
     unsigned pieces = 0, points = 0;
-    bool ok = Build(world, m.type) && Construct(world, m.type, &pieces, &points);
+    bool ok = scoped && Build(world, m.type) && Construct(world, m.type, &pieces, &points);
     if (scoped) ViewListScope_End();
     *(U64*)(world + LIST_OFFSET + 8) = Q(world + LIST_OFFSET);
     memcpy(w + FIRST_OFFSET, own, sizeof(own));

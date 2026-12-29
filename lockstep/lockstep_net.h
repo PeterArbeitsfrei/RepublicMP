@@ -95,6 +95,9 @@ int LockstepNet_TakePauseToggles();
 int LockstepNet_TakeSpeedRequest(); // 0 = none
 // Any thread: tells the players the world is sent again (a re-sync).
 void LockstepNet_SendResync();
+// Game thread. A command cannot safely be replayed again. Ask the host
+// for its world once, or start the same recovery locally on the host.
+void LockstepNet_RequestWorld();
 // Any thread: a keepalive (host: also the player list), and the time since
 // the other side sent anything (host: the quietest player).
 void LockstepNet_Ping();

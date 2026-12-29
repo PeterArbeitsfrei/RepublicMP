@@ -5,6 +5,7 @@
 #include "wallets.h"
 #include "../determinism/determinism.h"
 #include "../world/networks.h"
+#include "../world/view_list_scope.h"
 #include "../world/buildings.h"
 #include "../world/menus_closed.h"
 #include "../world/local_builds.h"
@@ -53,6 +54,8 @@
 #include "../determinism/waste_trace.h"
 #include "../core/guard.h"
 #include <vector>
+#include <atomic>
+#include <mutex>
 #include <string.h>
 
 void Commands_Bind(const ModHost* host)
@@ -104,13 +107,31 @@ struct Command {
     std::vector<BYTE> data;
 };
 
-static CRITICAL_SECTION g_commandsLock;
-static bool g_commandsLockReady = false;
+// A boundary borrows commands from g_due (host) or g_record (player).
+// Session teardown runs on a worker. It must wait for the whole boundary,
+// including post-command bookkeeping, before discarding either vector.
+// Only the game thread and session transitions take this lock. UI capture
+// uses the independent outbox lock, never held across game or network calls.
+// Lock order when both are needed: replay, then outbox.
+static std::mutex g_replayLock;
+static std::mutex g_commandsLock;
 static std::vector<Command> g_outbox;    // captured, not yet given a boundary
+// On a renderer stall retain the unconsumed suffix, ahead of new input.
+static std::vector<Command> g_due;
+static size_t g_dueAt = 0;
+static bool g_waitingForWorld = false;
+
+static void ResetReplay()
+{
+    g_due.clear();
+    g_dueAt = 0;
+    g_waitingForWorld = false;
+    g_constructionReplay = {};
+}
 static std::vector<Command> g_record;    // probe run 1: made, in order
 static size_t g_replayAt = 0;            // probe run 2: next recorded command
 static size_t g_replayed = 0;
-static volatile bool g_capturing = false;
+static std::atomic<bool> g_capturing{false};
 static bool ApplyGameRules(const void* data, size_t size);
 static bool g_replaying = false;
 static volatile LONG g_applying = 0;
@@ -122,24 +143,8 @@ static unsigned g_seq = 0;
 static int g_session = COMMANDS_OFF; // in a session the player keeps the host's commands in g_record
 static CommandAreaFn g_areaRule = nullptr;
 
-static void Lock()
-{
-    if (!g_commandsLockReady) {
-        InitializeCriticalSection(&g_commandsLock);
-        g_commandsLockReady = true;
-    }
-    EnterCriticalSection(&g_commandsLock);
-}
-
-static void Unlock()
-{
-    LeaveCriticalSection(&g_commandsLock);
-}
-
-// Lock() for a scope: a failed push (core/guard.h) cannot leave the queue locked.
 struct CommandsLockScope {
-    CommandsLockScope() { Lock(); }
-    ~CommandsLockScope() { Unlock(); }
+    std::lock_guard<std::mutex> lock{g_commandsLock};
 };
 
 bool Commands_Capturing()
@@ -235,7 +240,7 @@ void Commands_Submit(int kind, const void* data, size_t size)
         c.seq = 0;
         c.data.assign((const BYTE*)data, (const BYTE*)data + size);
         CommandsLockScope lock;
-        g_outbox.push_back(std::move(c));
+        if (g_capturing) g_outbox.push_back(std::move(c));
     });
     if (!ok) Logf("republicmp  LOCKSTEP: %s NOT captured - it stays on this PC only", KindName(kind));
     else if (!Frequent(kind)) Logf("republicmp  LOCKSTEP: %s captured - made at the next boundary", KindName(kind));
@@ -544,6 +549,7 @@ static bool ApplySpawnBuilding(const BuildingMsg& m)
 
 bool Commands_SpawnBuildingNow(const BuildingMsg& m)
 {
+    if (!Commands_Applying()) g_constructionReplay.BeginAttempt();
     bool ok = ApplySpawnBuilding(m);
     if (g_spawned) g_spawned(ok);
     return ok;
@@ -571,11 +577,11 @@ static bool ApplyKind(const Command& c)
     case LS_CMD_NET_DEMOLISH:
         if (n == sizeof(NetDemolishMsg)) {
             ok = Networks_ApplyCommandDemolish(*(const NetDemolishMsg*)p);
-            LocalBuilds_DemolishMade(*(const NetDemolishMsg*)p);
+            if (!g_constructionReplay.Failed()) LocalBuilds_DemolishMade(*(const NetDemolishMsg*)p);
         } else if (n == sizeof(NetDemolishHoverMsg)) {
             const NetDemolishHoverMsg& h = *(const NetDemolishHoverMsg*)p;
             ok = Networks_ApplyCommandDemolishHover(h);
-            LocalBuilds_DemolishMade(h.m, &h.hover);
+            if (!g_constructionReplay.Failed()) LocalBuilds_DemolishMade(h.m, &h.hover);
         }
         break;
     case LS_CMD_PLACE:
@@ -586,7 +592,7 @@ static bool ApplyKind(const Command& c)
         break;
     case LS_CMD_SPAWN_BUILDING:
         if (n == sizeof(BuildingMsg) && c.player == 0) ok = ApplySpawnBuilding(*(const BuildingMsg*)p);
-        if (g_spawned) g_spawned(ok);
+        if (g_spawned && !g_constructionReplay.Failed()) g_spawned(ok);
         break;
     case LS_CMD_SETTING:
         if (n == sizeof(BuildingSettingMsg)) ok = BuildingSettings_ApplyCommand(*(const BuildingSettingMsg*)p);
@@ -716,14 +722,15 @@ static bool ApplyKind(const Command& c)
     return ok;
 }
 
-// Makes one command through the module of its kind. A payload whose size does
-// not match the kind's message refuses it.
-static void Apply(const Command& c)
+// True consumes the command (including a normal engine refusal). False
+// holds this boundary: no grant, sequence advance or broadcast yet.
+static bool Apply(const Command& c)
 {
+    g_constructionReplay.BeginAttempt();
     if (g_areaRule && !InArea(c.kind, c.player, c.data.data(), c.data.size())) {
         Logf("republicmp  LOCKSTEP: #%u %s of player %d after tick %llu - refused: outside their area", c.seq,
              KindName(c.kind), c.player, c.afterTick);
-        return;
+        return true;
     }
     std::vector<StorageRecord> recipes;
     bool recipeAudit = false;
@@ -772,23 +779,34 @@ static void Apply(const Command& c)
     double paidRub = *Rubles() - rubBefore, paidUsd = *Dollars() - usdBefore;
     Wallets_CommandEnd();
     BuildModes_CommandEnd();
+    auto result = g_constructionReplay.Finish(GetTickCount64());
+    if (result != ConstructionReplay::Done) {
+        Logf("republicmp  LOCKSTEP: #%u %s after tick %llu - no shared view, %s", c.seq, KindName(c.kind), c.afterTick,
+             result == ConstructionReplay::Retry ? "holding this boundary" : "world recovery required");
+        if (result == ConstructionReplay::Resync && g_session != COMMANDS_OFF && LockstepNet_CommandsReady()) {
+            g_waitingForWorld = true;
+            LockstepNet_RequestWorld();
+        }
+        return false;
+    }
     char money[96] = "";
     if (paidRub != 0.0 || paidUsd != 0.0)
         sprintf_s(money, " (money %+.4f rubles %+.4f dollars)", paidRub, paidUsd);
     if (!Frequent(c.kind) || !ok || (money[0] && Determinism_GetMoneyTrace()))
         Logf("republicmp  LOCKSTEP: #%u %s after tick %llu - %s%s", c.seq, KindName(c.kind), c.afterTick,
              ok ? "made" : "not made", money);
+    return true;
 }
 
 bool Commands_Due(unsigned long long completed)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
+    if (g_waitingForWorld || g_dueAt < g_due.size()) return true;
     if (g_session == COMMANDS_PLAYER && g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed)
         return true;
     if (g_replaying) return g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed;
-    Lock();
-    bool any = !g_outbox.empty();
-    Unlock();
-    return any;
+    CommandsLockScope lock;
+    return !g_outbox.empty();
 }
 
 bool Commands_Applying()
@@ -803,61 +821,75 @@ bool Commands_ApplyingRemote()
 
 // Player: its own actions go to the host; what the host made after this
 // tick is made here now (TCP brought it before the grant of the next tick).
-static void PlayerBoundary(unsigned long long completed)
+static bool PlayerBoundary(unsigned long long completed)
 {
     std::vector<Command> mine;
-    Lock();
-    mine.swap(g_outbox);
-    Unlock();
-    for (const Command& c : mine) LockstepNet_SendCommand(c.kind, 0, 0, c.data.data(), c.data.size());
+    {
+        CommandsLockScope lock;
+        mine.swap(g_outbox);
+    }
+    for (const Command& c : mine) {
+        if (!LockstepNet_CommandsReady()) return false;
+        LockstepNet_SendCommand(c.kind, 0, 0, c.data.data(), c.data.size());
+    }
     while (g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed) {
-        const Command& c = g_record[g_replayAt++];
+        const Command& c = g_record[g_replayAt];
         if (c.afterTick < completed)
             Logf("republicmp  LOCKSTEP: #%u was made by the host after tick %llu, here after %llu - the games will differ",
                  c.seq, c.afterTick, completed);
-        Apply(c);
+        if (!Apply(c) || !LockstepNet_CommandsReady()) return false;
+        ++g_replayAt;
     }
     if (g_replayAt > 256) {
         g_record.erase(g_record.begin(), g_record.begin() + g_replayAt);
         g_replayAt = 0;
     }
+    return true;
 }
 
-void Commands_Boundary(unsigned long long completed)
+bool Commands_Boundary(unsigned long long completed)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
+    if (g_waitingForWorld) return false;
     // Loading the shared world enables capture before the lockstep sockets
     // are ready. Applying here earlier loses commands: the host changes its
     // world and broadcasts to nobody; the player drains requests into no link.
     // Keep both queues intact until the transport has finished its setup.
-    if ((g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) && !LockstepNet_CommandsReady()) return;
+    if ((g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) && !LockstepNet_CommandsReady()) return false;
     if (g_session == COMMANDS_HOST || g_session == COMMANDS_PLAYER) Rename_LogCities();
-    if (g_session == COMMANDS_PLAYER) {
-        PlayerBoundary(completed);
-        return;
-    }
+    if (g_session == COMMANDS_PLAYER) return PlayerBoundary(completed);
     if (g_replaying) {
         while (g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed) {
-            const Command& c = g_record[g_replayAt++];
+            const Command& c = g_record[g_replayAt];
             if (c.afterTick < completed)
                 Logf("republicmp  LOCKSTEP: #%u was recorded after tick %llu, made after %llu - the runs cannot match",
                      c.seq, c.afterTick, completed);
-            Apply(c);
+            if (!Apply(c)) return false;
+            ++g_replayAt;
             g_replayed++;
         }
-        return;
+        return true;
     }
-    if (g_session == COMMANDS_HOST) Rename_ShareNewCities();
-    std::vector<Command> due;
-    Lock();
-    due.swap(g_outbox);
-    Unlock();
-    for (Command& c : due) {
+    if (g_due.empty()) {
+        if (g_session == COMMANDS_HOST) Rename_ShareNewCities();
+        CommandsLockScope lock;
+        g_due.swap(g_outbox);
+    }
+    for (; g_dueAt < g_due.size(); ++g_dueAt) {
+        Command& c = g_due[g_dueAt];
         c.afterTick = completed;
-        c.seq = ++g_seq;
-        Apply(c);
+        c.seq = g_seq + 1;
+        if (!Apply(c)) return false;
+        // CloseLockstep marks the transport unavailable before waiting for
+        // Commands_SetSession. Never broadcast or start the remaining suffix.
+        if (g_session == COMMANDS_HOST && !LockstepNet_CommandsReady()) return false;
+        ++g_seq;
         if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(c.kind, c.afterTick, c.player, c.data.data(), c.data.size());
         else if (g_capturing) g_record.push_back(std::move(c));
     }
+    g_due.clear();
+    g_dueAt = 0;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,10 +1160,13 @@ void Commands_LateEnd()
 
 void Commands_SetSession(int role)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
+    ResetReplay();
     g_haveFrameRecord = false;
-    Lock();
-    g_outbox.clear();
-    Unlock();
+    {
+        CommandsLockScope lock;
+        g_outbox.clear();
+    }
     g_record.clear();
     g_replayAt = g_replayed = 0;
     g_replaying = false;
@@ -1145,6 +1180,7 @@ void Commands_SetSession(int role)
 
 void Commands_SubmitRemote(int kind, int player, const void* data, size_t size)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
     if (g_session != COMMANDS_HOST) return;
     Command c;
     c.kind = kind;
@@ -1161,6 +1197,7 @@ void Commands_SubmitRemote(int kind, int player, const void* data, size_t size)
 
 void Commands_Receive(int kind, int player, unsigned long long afterTick, const void* data, size_t size)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
     if (g_session != COMMANDS_PLAYER) return;
     Command c;
     c.kind = kind;
@@ -1173,10 +1210,13 @@ void Commands_Receive(int kind, int player, unsigned long long afterTick, const 
 
 void Commands_ProbeRun(int run, bool record)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
+    ResetReplay();
     g_haveFrameRecord = false;
-    Lock();
-    g_outbox.clear();
-    Unlock();
+    {
+        CommandsLockScope lock;
+        g_outbox.clear();
+    }
     g_replaying = record && run == 1;
     g_capturing = record && run == 0;
     if (run == 0) {
@@ -1193,13 +1233,16 @@ void Commands_ProbeRun(int run, bool record)
 
 void Commands_ProbeEnd(size_t* recorded, size_t* replayed)
 {
+    std::lock_guard<std::mutex> replay(g_replayLock);
+    ResetReplay();
     g_capturing = false;
     g_replaying = false;
     if (recorded) *recorded = g_record.size();
     if (replayed) *replayed = g_replayed;
-    Lock();
-    g_outbox.clear();
-    Unlock();
+    {
+        CommandsLockScope lock;
+        g_outbox.clear();
+    }
     std::vector<Command>().swap(g_record);
     g_replayAt = g_replayed = 0;
 }

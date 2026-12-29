@@ -586,10 +586,13 @@ static bool ApplySegmentImpl(const NetSegment& seg, bool* outEngineAccepted)
     BoxAdd(box, seg.startNode);
     BoxAdd(box, seg.endNode);
     for (int i = 0; i < seg.pointCount && i < NET_MAX_POINTS; i++) BoxAdd(box, seg.points[i].pos);
-    bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN);
-    bool ok = ApplySegmentImplInner(seg, outEngineAccepted);
-    if (scoped) ViewListScope_End();
-    return ok;
+    *outEngineAccepted = false;
+    if (!BeginScope(box, SCOPE_ROAD_MARGIN)) return false;
+    __try {
+        return ApplySegmentImplInner(seg, outEngineAccepted);
+    } __finally {
+        ViewListScope_End();
+    }
 }
 
 static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted)
@@ -819,10 +822,12 @@ static bool ApplyUpgradePiece(int category, const NetUpgradeMsg& msg, const NetP
     ScopeBox box = {};
     BoxAdd(box, piece.segStart);
     BoxAdd(box, piece.segEnd);
-    bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN * 2);
-    bool ok = ApplyUpgradePieceInner(category, msg, piece);
-    if (scoped) ViewListScope_End();
-    return ok;
+    if (!BeginScope(box, SCOPE_ROAD_MARGIN * 2)) return false;
+    __try {
+        return ApplyUpgradePieceInner(category, msg, piece);
+    } __finally {
+        ViewListScope_End();
+    }
 }
 
 static bool ApplyUpgradePieceInner(int category, const NetUpgradeMsg& msg, const NetPiece& piece)
@@ -1312,10 +1317,13 @@ static bool ApplyDemolish(const NetDemolishMsg& m, bool* outRemoved)
     ScopeBox box = {};
     BoxAdd(box, m.cursor);
     if (m.hasRange) { BoxAdd(box, m.rangeA); BoxAdd(box, m.rangeB); }
-    bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN);
-    bool ok = ApplyDemolishInner(m, outRemoved);
-    if (scoped) ViewListScope_End();
-    return ok;
+    *outRemoved = false;
+    if (!BeginScope(box, SCOPE_ROAD_MARGIN)) return false;
+    __try {
+        return ApplyDemolishInner(m, outRemoved);
+    } __finally {
+        ViewListScope_End();
+    }
 }
 
 static bool ApplyDemolishInner(const NetDemolishMsg& m, bool* outRemoved)
