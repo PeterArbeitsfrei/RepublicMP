@@ -28,7 +28,7 @@ struct JoinMsg {
     unsigned magic;
     unsigned table, networks; // the network's place in the world's table, the table's size
     unsigned node, nodes;     // the node's place in the network's +298, the list's size
-    float point[3];           // the node's position (bits compared)
+    float point[3];           // the node's position (see join_target.h)
 };
 #pragma pack(pop)
 
