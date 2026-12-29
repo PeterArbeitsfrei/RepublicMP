@@ -3,7 +3,9 @@
 // the disassembly of 1.1.1.9).
 #include "rename.h"
 #include "commands.h"
+#include <algorithm>
 #include <string.h>
+#include <utility>
 #include <vector>
 
 typedef unsigned __int64 U64;
@@ -254,7 +256,12 @@ static const char* Apply(const RenameMsg& m)
 // 330690 -> 32f450) is named with C3D_LANGUAGE::GetString of a random entry:
 // the same entry is another name in another language. The host names the
 // cities that appeared since the last boundary for every PC.
-static int g_knownCities = -1;
+// Deleting a city can shift the rest and hide an addition even at the
+// same count. Match by local object and position, never by name or slot.
+// Only the current index and position check travel to the other PCs.
+using CityId = std::pair<U64, unsigned>;
+static std::vector<CityId> g_knownCities;
+static bool g_citiesPrimed = false;
 // Every PC, at each boundary: a city that appeared or whose name changed is
 // logged with its place, name and position, so the two PCs' logs show where
 // their cities differ. A hash of each city's position and name, by index.
@@ -262,33 +269,57 @@ static std::vector<unsigned> g_cityNames;
 
 void Rename_ResetCities()
 {
-    g_knownCities = -1;
+    g_knownCities.clear();
+    g_citiesPrimed = false;
     g_cityNames.clear();
 }
 
-static void ShareNewCities()
+static bool ReadCities(std::vector<CityId>& cities)
 {
-    U64 begin = 0;
-    unsigned n = 0;
-    if (!List((U64)World() + CITY_LIST, MAX_CITIES, begin, n)) return;
-    if (g_knownCities < 0 || n < (unsigned)g_knownCities) {
-        g_knownCities = (int)n;
-        return;
+    __try {
+        U64 begin = 0;
+        unsigned n = 0;
+        if (!List((U64)World() + CITY_LIST, MAX_CITIES, begin, n)) return false;
+        cities.clear();
+        cities.reserve(n);
+        for (unsigned i = 0; i < n; i++) {
+            U64 city = Q(begin + (U64)i * 8);
+            cities.emplace_back(city, city ? CityCheck(city) : 0);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    for (unsigned i = (unsigned)g_knownCities; i < n; i++) {
-        U64 city = Q(begin + (U64)i * 8);
-        if (!city) continue;
-        RenameMsg m;
-        memset(&m, 0, sizeof(m));
+}
+
+void Rename_PrimeCities()
+{
+    if (g_citiesPrimed || !ReadCities(g_knownCities)) return;
+    std::sort(g_knownCities.begin(), g_knownCities.end());
+    g_citiesPrimed = true;
+}
+
+void Rename_ShareNewCities(U64 completed, CityNameSink send)
+{
+    std::vector<CityId> current;
+    if (!g_citiesPrimed || !ReadCities(current)) return;
+    for (unsigned i = 0; i < current.size(); i++) {
+        U64 city = current[i].first;
+        if (!city || std::binary_search(g_knownCities.begin(), g_knownCities.end(), current[i])) continue;
+        RenameMsg m = {};
         m.magic = MAGIC;
         m.kind = KIND_CITY;
         m.index = i;
-        m.check = CityCheck(city);
-        if (!CopyText(city + CITY_NAME, CITY_CHARS, m)) continue;
+        m.check = current[i].second;
+        if (!CopyText(city + CITY_NAME, CITY_CHARS, m)) {
+            current[i] = {}; // try this city again at the next boundary
+            continue;
+        }
         Logf("republicmp  RENAME: city #%u appeared - its name here goes to every PC", i);
-        Commands_Submit(LS_CMD_RENAME, &m, sizeof(m));
+        send(completed, &m, sizeof(m));
     }
-    g_knownCities = (int)n;
+    std::sort(current.begin(), current.end());
+    g_knownCities.swap(current);
 }
 
 static void LogCityChanges()
@@ -319,14 +350,6 @@ void Rename_LogCities()
 {
     __try {
         LogCityChanges();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void Rename_ShareNewCities()
-{
-    __try {
-        ShareNewCities();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
