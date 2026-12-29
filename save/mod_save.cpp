@@ -113,8 +113,7 @@ static void WriteFile(const char* name)
 {
     char folder[MAX_PATH], path[MAX_PATH], temp[MAX_PATH];
     if (!SaveFolder(name, folder, sizeof(folder))) return;
-    // A save into a folder that is not there wrote nothing either (the
-    // game's exit save "saved_last" without its folder).
+    // A save into a missing folder wrote no game files either.
     DWORD attributes = GetFileAttributesA(folder);
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\" MOD_SAVE_FILE, folder);
@@ -152,8 +151,21 @@ static void WriteFile(const char* name)
 
 static void HookedSave(unsigned char* world)
 {
-    o_save(world);
     char name[NAME_BYTES];
+    // On exit the game writes directly into media_soviet/saved_last
+    // without the save window's folder creation (docs/findings.md).
+    // Prepare only this built-in slot. Always let the game try its save.
+    if (CopyName((const char*)world + SAVE_NAME_OFFSET, name) && !strcmp(name, "saved_last")) {
+        char folder[MAX_PATH];
+        if (SaveFolder("saved_last", folder, sizeof(folder)) && !CreateDirectoryA(folder, nullptr)) {
+            DWORD error = GetLastError();
+            DWORD attr = GetFileAttributesA(folder);
+            if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+                Logf("republicmp  MOD SAVE: could not prepare saved_last (error %lu)", error);
+        }
+    }
+    o_save(world);
+    // The game may have updated the save name.
     if (CopyName((const char*)world + SAVE_NAME_OFFSET, name)) WriteFile(name);
 }
 
