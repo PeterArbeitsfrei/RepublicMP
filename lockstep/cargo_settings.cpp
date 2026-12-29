@@ -4,8 +4,10 @@
 #include "cargo_settings.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../determinism/determinism.h"
 #include <algorithm>
 #include <string.h>
+#include <unordered_set>
 #include <vector>
 
 #define WORLD_RVA 0x9D4F10
@@ -33,7 +35,6 @@
 #define RESOURCE_STRIDE 0x340
 #define TYPES 0x12840
 #define TYPE_STRIDE 0x9F08
-#define MAX_OBJECTS 8            // per kind
 #define MAX_WINDOWS 4096
 #define MAX_LIST 1000000
 #define MAX_RECORDS 256
@@ -319,6 +320,7 @@ struct Watched {
 static std::vector<Watched> g_watched;
 static bool g_taken = false;
 static unsigned long long g_epoch = 0;
+static unsigned g_load;
 
 static bool Clicked()
 {
@@ -337,7 +339,8 @@ static bool SortedList(U64 at, std::vector<U64>& out)
 }
 
 // The vehicles of open vehicle windows and the buildings of any open window (a
-// selection window counts as its parent), at most MAX_OBJECTS of each.
+// selection window counts as its parent). Any one of the open windows can
+// edit a half. Deduplicate by object, preserving window order for submission.
 static void Shown(std::vector<Watched>& out)
 {
     U64 w[2] = {};
@@ -347,7 +350,7 @@ static void Shown(std::vector<Watched>& out)
     std::vector<U64> vehicles, buildings;
     SortedList((U64)World() + VEHICLES_OFFSET, vehicles);
     SortedList((U64)World() + BUILDINGS_OFFSET, buildings);
-    int taken[2] = {};
+    std::unordered_set<U64> watched;
     for (U64 win : windows) {
         U64 objects[2] = {}, parent = 0;
         unsigned kinds[2] = {};
@@ -362,11 +365,9 @@ static void Shown(std::vector<Watched>& out)
             if (!object) continue;
             if (kinds[i] == VEHICLE_WINDOW && std::binary_search(vehicles.begin(), vehicles.end(), object)) kind = KIND_STOP;
             else if (std::binary_search(buildings.begin(), buildings.end(), object)) kind = KIND_LINK;
-            if (kind < 0 || taken[kind] >= MAX_OBJECTS) continue;
-            bool listed = false;
-            for (const Watched& s : out) listed |= s.object == object;
+            if (kind < 0) continue;
             unsigned records = RecordCount(kind, object);
-            if (listed || !records) continue;
+            if (!records || !watched.insert(object).second) continue;
             Watched s;
             s.kind = kind;
             s.object = object;
@@ -376,7 +377,6 @@ static void Shown(std::vector<Watched>& out)
             for (unsigned k = 0; k < records * HALVES && ok; k++) ok = ReadHalf(HalfAt(kind, object, k / HALVES, k % HALVES), s.halves[k]);
             if (!ok) continue;
             out.push_back(std::move(s));
-            taken[kind]++;
         }
     }
 }
@@ -385,9 +385,10 @@ void CargoSettings_Before(bool simBusy)
 {
     g_taken = false;
     g_watched.clear();
-    if (simBusy || !Commands_TakeUi() || !Clicked() || !Ready()) return;
-    Shown(g_watched);
+    if (simBusy || !Commands_TakeUi() || !Clicked() || !Ready() || Determinism_WorldLoading()) return;
+    g_load = Determinism_WorldLoads();
     g_epoch = Commands_ApplyEpoch();
+    Shown(g_watched);
     g_taken = !g_watched.empty();
 }
 
@@ -411,7 +412,8 @@ void CargoSettings_After(bool simBusy)
 {
     if (!g_taken) return;
     g_taken = false;
-    if (!simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch) {
+    if (!simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch &&
+        !Determinism_WorldLoading() && Determinism_WorldLoads() == g_load) {
         for (const Watched& s : g_watched) {
             if (RecordCount(s.kind, s.object) != s.records) continue; // a record added or removed: not compared
             for (unsigned k = 0; k < s.records * HALVES; k++) {
