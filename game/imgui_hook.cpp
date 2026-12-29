@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "imgui_hook.h"
+#include "dx11_startup.h"
 #include "window_focus.h"
 #include "main_menu_hook.h"
 #include "input_block.h"
@@ -29,7 +30,6 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 static ID3D11Device* g_pd3dDevice = nullptr;
 static ID3D11DeviceContext* g_pd3dContext = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
-static HWND g_hwnd = nullptr;
 static WNDPROC g_originalWndProc = nullptr;
 static bool g_initialized = false;
 static bool g_insertWasDown = false;
@@ -127,23 +127,12 @@ void ImGuiHook_Bind(const ModHost* host)
     ModHost_Bind(host);
 }
 
-static void CreateRenderTarget(IDXGISwapChain* swapChain)
+static void LogInitFailure(const char* step, HRESULT hr)
 {
-    ID3D11Texture2D* backBuffer = nullptr;
-    swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuffer);
-    if (backBuffer)
-    {
-        g_pd3dDevice->CreateRenderTargetView(backBuffer, nullptr, &g_mainRenderTargetView);
-        backBuffer->Release();
-    }
-}
-
-static void CleanupRenderTarget()
-{
-    if (g_mainRenderTargetView)
-    {
-        g_mainRenderTargetView->Release();
-        g_mainRenderTargetView = nullptr;
+    static int logged = 0;
+    if (logged < 3) {
+        ++logged;
+        Logf("republicmp  IMGUI: %s failed, hr=0x%08lX - retrying on Present", step, (unsigned long)hr);
     }
 }
 
@@ -213,20 +202,27 @@ void ImGuiHook_EnsureInit(IDXGISwapChain* swapChain)
     if (g_initialized || !swapChain)
         return;
 
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), (void**)&g_pd3dDevice)) || !g_pd3dDevice)
+    DX11OverlayTarget target;
+    const char* step = nullptr;
+    HRESULT hr = DX11_OpenTarget(swapChain, target, step);
+    if (FAILED(hr)) {
+        LogInitFailure(step, hr);
         return;
-    g_pd3dDevice->GetImmediateContext(&g_pd3dContext);
-
-    DXGI_SWAP_CHAIN_DESC desc = {};
-    swapChain->GetDesc(&desc);
-    g_hwnd = desc.OutputWindow;
-    if (!g_hwnd)
-        return;
-
-    CreateRenderTarget(swapChain);
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    if (!ImGui_ImplWin32_Init(target.window)) {
+        ImGui::DestroyContext();
+        LogInitFailure("ImGui_ImplWin32_Init", E_FAIL);
+        return;
+    }
+    if (!ImGui_ImplDX11_Init(target.device.Get(), target.context.Get())) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        LogInitFailure("ImGui_ImplDX11_Init", E_FAIL);
+        return;
+    }
     ImGuiIO& io = ImGui::GetIO();
     PlaceImGuiIni(io);
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -235,14 +231,16 @@ void ImGuiHook_EnsureInit(IDXGISwapChain* swapChain)
     LoadFonts(io);
     ImGuiHook_SetSizePercent(Profile_GetInt("overlay", "ui_scale", 100));
 
-    ImGui_ImplWin32_Init(g_hwnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dContext);
+    g_pd3dDevice = target.device.Detach();
+    g_pd3dContext = target.context.Detach();
+    g_mainRenderTargetView = target.view.Detach();
 
     // Subclass the game window now that its HWND is known.
-    g_originalWndProc = (WNDPROC)SetWindowLongPtr(g_hwnd, GWLP_WNDPROC, (LONG_PTR)HookedWndProc);
+    g_originalWndProc = (WNDPROC)SetWindowLongPtr(target.window, GWLP_WNDPROC, (LONG_PTR)HookedWndProc);
 
     g_initialized = true;
-    Logf("republicmp  IMGUI: initialized, hwnd=%p", (void*)g_hwnd);
+    Logf("republicmp  IMGUI: initialized, hwnd=%p, D3D feature level=0x%04X",
+         (void*)target.window, (unsigned)g_pd3dDevice->GetFeatureLevel());
 }
 
 void ImGuiHook_NewFrameAndRender()
