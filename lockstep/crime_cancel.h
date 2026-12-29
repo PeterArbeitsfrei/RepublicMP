@@ -11,7 +11,7 @@
 // case, 0.0) and 2580d0(world, case).
 //
 // The je jumps to a relay: in a session's interface frame the press becomes a
-// command (the building, the case's place in +1388 and a check of its +4 and
+// command (the building, the list length, the case's place in +1388 and its +4 and
 // +70) and the row counts as acted; every PC makes the effect on its own case
 // at the boundary. Elsewhere the window goes on as before.
 #pragma once
