@@ -23,9 +23,7 @@
 #define RESOURCE_STRIDE 0x340
 #define TYPES 0x12840            // vehicle types (0x9f08 each)
 #define TYPE_STRIDE 0x9F08
-#define CITY_LIST 0x10348        // cities and areas (pointers; a city's position at +4)
 #define CITY_POSITION 4
-#define MAX_CITIES 4096
 #define BORDER_REFRESH 0x6BF1D0  // the border stop's follow-up (by SoylentGreed)
 #define RESOURCE_BY_NAME 0x2AA830
 #define BORDER_WORKERS 0x8F3438  // the name the workers' resource has
@@ -448,7 +446,7 @@ static unsigned CityCheck(U64 city)
 static bool CityRef(U64 city, RouteRef& r)
 {
     U64 begin = Q((U64)World() + CITY_LIST), end = Q((U64)World() + CITY_LIST + 8);
-    if (!city || !begin || end < begin || (end - begin) / 8 > MAX_CITIES) return false;
+    if (!city || !begin || end < begin || (end - begin) % 8 || (end - begin) / 8 > MAX_CITIES) return false;
     for (U64 at = begin; at < end; at += 8)
         if (Q(at) == city) {
             r.list = 0;
@@ -462,7 +460,8 @@ static bool CityRef(U64 city, RouteRef& r)
 static U64 CityAt(const RouteRef& r)
 {
     U64 begin = Q((U64)World() + CITY_LIST), end = Q((U64)World() + CITY_LIST + 8);
-    if (!begin || end < begin || r.place < 0 || (U64)r.place >= (end - begin) / 8) return 0;
+    if (!begin || end < begin || (end - begin) % 8 || (end - begin) / 8 > MAX_CITIES ||
+        r.place < 0 || (U64)r.place >= (end - begin) / 8) return 0;
     U64 city = Q(begin + (U64)r.place * 8);
     return city && CityCheck(city) == r.check ? city : 0;
 }
