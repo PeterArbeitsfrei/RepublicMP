@@ -3,6 +3,7 @@
 // the disassembly of 1.1.1.9).
 #include "rename.h"
 #include "commands.h"
+#include "../game/world.h"
 #include <string.h>
 #include <vector>
 
@@ -21,6 +22,9 @@ typedef unsigned __int64 U64;
 #define JUNCTION_NAME 4
 #define JUNCTION_NAMED 0xD0
 #define JUNCTION_CHARS 0x40
+#define BUILDING_NAME 0x114 // the card name in building_switches, separate from the sign
+#define BUILDING_CHARS 0x40
+#define MAX_BUILDING_NAMES 1000000
 #define MAX_NODES 16
 #define MAX_CHARS 0x40
 #define WINDOW_LIST 0xCAC0    // world: the open windows (begin, end)
@@ -88,7 +92,22 @@ bool Rename_InstallLabelRefresh()
 }
 #define MAGIC 0x314D414E
 
-enum { KIND_CITY = 3, KIND_CROSSROAD = 0xA };
+enum { KIND_BUILDING = 1, KIND_CITY = 3, KIND_CROSSROAD = 0xA };
+
+static unsigned Capacity(unsigned kind)
+{
+    switch (kind) {
+    case KIND_CITY: return CITY_CHARS;
+    case KIND_CROSSROAD: return JUNCTION_CHARS;
+    case KIND_BUILDING: return BUILDING_CHARS;
+    default: return 0;
+    }
+}
+
+static const char* KindText(unsigned kind)
+{
+    return kind == KIND_CITY ? "city" : kind == KIND_BUILDING ? "building" : "crossroad";
+}
 
 #pragma pack(push, 1)
 struct RenameMsg {
@@ -134,7 +153,14 @@ static bool List(U64 at, unsigned max, U64& begin, unsigned& count)
     return true;
 }
 
-// The field's owner: a listed city (its index) or a junction (its first node's index).
+// Buildings use the same index and ID as Ref_Building. Only the rename
+// editor walks the list, including on maps too large for UI snapshots.
+static bool Buildings(U64& begin, unsigned& count)
+{
+    return List((U64)g_exeBase + GAME_BUILDINGS_BEGIN_RVA, MAX_BUILDING_NAMES, begin, count);
+}
+
+// The field must belong to a listed city, building or junction.
 static bool Identify(U64 field, RenameMsg& m)
 {
     U64 world = (U64)World(), begin = 0;
@@ -146,6 +172,16 @@ static bool Identify(U64 field, RenameMsg& m)
                 m.kind = KIND_CITY;
                 m.index = i;
                 m.check = CityCheck(city);
+                return true;
+            }
+        }
+    if (Buildings(begin, n))
+        for (unsigned i = 0; i < n; i++) {
+            U64 building = Q(begin + (U64)i * 8);
+            if (building && building + BUILDING_NAME == field) {
+                m.kind = KIND_BUILDING;
+                m.index = i;
+                m.check = *(unsigned*)building;
                 return true;
             }
         }
@@ -198,26 +234,36 @@ bool Rename_Capture(U64 field, U64 length, U64 text)
     memset(&m, 0, sizeof(m));
     m.magic = MAGIC;
     if (!field || !text || !GuardedIdentify(field, m)) return false;
-    unsigned want = m.kind == KIND_CITY ? CITY_CHARS : JUNCTION_CHARS;
+    unsigned want = Capacity(m.kind);
     if ((unsigned)length != want || !CopyText(text, want, m)) {
         Logf("republicmp  RENAME: a %s name not shared - unexpected length %u; written on this PC only",
-             m.kind == KIND_CITY ? "city" : "crossroad", (unsigned)length);
+             KindText(m.kind), (unsigned)length);
         return false;
     }
+    // Submit before the editor's follow-up at 801994 captures the line
+    // update. Skipping the local write also keeps it out of word replay.
     Commands_Submit(LS_CMD_RENAME, &m, sizeof(m));
     return true;
 }
 
 static const char* Apply(const RenameMsg& m)
 {
-    U64 world = (U64)World(), begin = 0, field = 0, flag = 0;
+    U64 world = (U64)World(), begin = 0, field = 0, flag = 0, target = 0;
     unsigned n = 0;
     if (m.kind == KIND_CITY) {
         if (!List(world + CITY_LIST, MAX_CITIES, begin, n) || m.index >= n) return "the city is not here";
         U64 city = Q(begin + (U64)m.index * 8);
         if (!city || CityCheck(city) != m.check) return "the city is not here";
         if (!Commands_PointInArea((const float*)(city + CITY_POSITION))) return "the city is outside the player's area";
+        target = city;
         field = city + CITY_NAME;
+    } else if (m.kind == KIND_BUILDING) {
+        if (!Buildings(begin, n) || m.index >= n) return "the building is not here";
+        target = Q(begin + (U64)m.index * 8);
+        if (!target || *(unsigned*)target != m.check) return "the building is not here";
+        if (!Commands_PointInArea((const float*)(target + GAME_BUILDING_POS_OFFSET)))
+            return "the building is outside the player's area";
+        field = target + BUILDING_NAME;
     } else {
         U64 roads = Q(world + ROAD_NETWORK);
         if (!roads || !List(roads + NETWORK_NODES, 10000000, begin, n) || m.index >= n) return "the crossroad is not here";
@@ -226,18 +272,18 @@ static const char* Apply(const RenameMsg& m)
         if (!Commands_PointInArea((const float*)(node + 4))) return "the crossroad is outside the player's area";
         U64 junction = Q(node + JUNCTION_OF_NODE);
         if (!junction) return "the node has no crossroad here";
+        target = junction;
         field = junction + JUNCTION_NAME;
         flag = junction + JUNCTION_NAMED;
     }
     unsigned short t[MAX_CHARS + 1] = {};
     memcpy(t, m.text, m.chars * 2);
-    memcpy((void*)field, t, (m.chars + 1) * 2);
+    memcpy((void*)field, t, (m.kind == KIND_BUILDING ? BUILDING_CHARS : m.chars + 1) * 2);
     if (flag) *(BYTE*)flag = 1;
     // What the rename window does after its write (8019ce..801a63): the open
-    // windows of that city or crossroad are drawn afresh, and the world's
+    // windows of that object are drawn afresh, and the world's
     // +fc8 is set to -0.5 so the names shown are made again. Without it the
     // name changed and this PC kept showing the old one.
-    U64 target = m.kind == KIND_CITY ? field - CITY_NAME : field - JUNCTION_NAME;
     U64 windows = 0;
     unsigned count = 0;
     if (List(world + WINDOW_LIST, MAX_WINDOWS, windows, count))
@@ -336,14 +382,19 @@ bool Rename_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(RenameMsg)) return false;
     RenameMsg m;
     memcpy(&m, data, sizeof(m));
-    unsigned limit = m.kind == KIND_CITY ? CITY_CHARS : m.kind == KIND_CROSSROAD ? JUNCTION_CHARS : 0;
+    unsigned limit = Capacity(m.kind);
     if (m.magic != MAGIC || !limit || m.chars >= limit) return false;
+    if (m.kind == KIND_BUILDING) {
+        if (m.text[m.chars]) return false;
+        for (unsigned i = 0; i < m.chars; ++i)
+            if (!m.text[i]) return false;
+    }
     const char* why;
     __try {
         why = Apply(m);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         why = "a fault while writing";
     }
-    Logf("republicmp  RENAME: %s name (%u characters): %s", m.kind == KIND_CITY ? "city" : "crossroad", m.chars, why ? why : "made");
+    Logf("republicmp  RENAME: %s name (%u characters): %s", KindText(m.kind), m.chars, why ? why : "made");
     return why == nullptr;
 }
