@@ -6,6 +6,8 @@
 #include "world_refs.h"
 #include "building_settings.h"
 #include "../determinism/determinism.h"
+#include "../game/world.h"
+#include <cmath>
 #include <string.h>
 #include <vector>
 
@@ -58,7 +60,16 @@ struct SwitchMsg {
     unsigned count;
     SwitchWord words[MAX_WORDS];
 };
+// A single stock amount is still one ordinary slot word. Its optional
+// resource name fits after that word, in space older readers ignore. A
+// valid offset in an old batch (even a reused one) cannot be this tag.
+struct StockIdentity {
+    unsigned tag;
+    char name[65];
+};
 #pragma pack(pop)
+#define STOCK_TAG 0x314B5453u // STK1
+static_assert(sizeof(StockIdentity) <= (MAX_WORDS - 1) * sizeof(SwitchWord));
 
 void BuildingSwitches_Bind(const ModHost* host)
 {
@@ -125,6 +136,10 @@ static std::vector<BYTE> g_bytes;
 static bool g_taken = false, g_click = false;
 static unsigned g_frame = 0;
 static unsigned long long g_epoch = 0;
+static unsigned long long g_stockTick = 0;
+static unsigned g_stockLoad = 0;
+static double g_rublesBefore = 0, g_dollarsBefore = 0;
+static bool g_spent = false;
 static std::vector<bool> g_noiseBuilding, g_noiseSlot[4], g_noiseWorld;
 static int g_noiseLogged = 0, g_heapLogged = 0, g_leftLogged = 0;
 
@@ -240,6 +255,71 @@ static void Submit(const SwitchMsg& m)
     Commands_Submit(LS_CMD_BUILDING_SWITCH, &m, sizeof(m));
 }
 
+// Like state_hash's MixEntries: the first eight bytes name a resource on
+// this PC; only its name, never the pointer, identifies it on another PC.
+static bool StockName(U64 entry, StockIdentity& id)
+{
+    U64 resource = 0;
+    return Copy(&resource, (const void*)entry, sizeof(resource)) &&
+           SafeReadStr((const void*)resource, id.name, sizeof(id.name)) && strlen(id.name) < 64;
+}
+
+static bool UniqueStock(U64 base, unsigned count, unsigned index, StockIdentity& id)
+{
+    if (index >= count || !StockName(base + 16 * index, id)) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (i == index) continue;
+        StockIdentity other = {};
+        if (!StockName(base + 16 * i, other) || !strcmp(other.name, id.name)) return false;
+    }
+    return true;
+}
+
+// The +00 vector may have moved, or a sampled frame may have marked all
+// amounts as noise. Only recover a single increase during a paid click.
+// Never read the old address. Everything except one amount must be unchanged.
+// The game has already chosen the amount. No addition, capacity guess or
+// second charge: TakeMoney in commands.cpp carries the balance as usual.
+static bool CaptureStock(const Range& r, U64 at, const BYTE* after)
+{
+    if (!g_spent || g_stockLoad != Determinism_WorldLoads() || g_stockTick != Determinism_StepCount()) return false;
+    const BYTE* before = g_bytes.data() + r.copy;
+    unsigned amount = 0;
+    for (unsigned row = 0; row < r.bytes; row += 16) {
+        const BYTE* a = before + row;
+        const BYTE* b = after + row;
+        if (!memcmp(a, b, 16)) continue;
+        if (amount || memcmp(a, b, 8) || memcmp(a + 12, b + 12, 4)) return false;
+        float from, to;
+        memcpy(&from, a + 8, 4);
+        memcpy(&to, b + 8, 4);
+        if (!std::isfinite(from) || !std::isfinite(to) || from < 0 || to <= from) return false;
+        amount = row + 8;
+    }
+    if (!amount) return false;
+    SwitchMsg m = {};
+    StockIdentity id = {};
+    id.tag = STOCK_TAG;
+    if (!GuardedRef(r.building, m.building) || !UniqueStock(at, r.bytes / 16, amount / 16, id)) return false;
+    m.kind = KIND_SLOT;
+    m.shape = r.shape;
+    m.count = 1;
+    m.words[0].offset = r.base + amount;
+    memcpy(&m.words[0].old, before + amount, 4);
+    memcpy(&m.words[0].now, after + amount, 4);
+    memcpy(&m.words[1], &id, sizeof(id));
+    if (!Copy((void*)(at + amount), before + amount, 4)) return false;
+    Submit(m);
+    return true;
+}
+
+// Vector headers are local even on platforms where a heap address is low.
+static bool StorageHeader(unsigned kind, unsigned offset)
+{
+    if (kind == KIND_BUILDING) return offset >= SLOTS_OFFSET && offset < SLOTS_OFFSET + 0x18;
+    return kind == KIND_SLOT && offset % SLOT_STRIDE < 0x18;
+}
+
 static void Compare(const Range& r, bool click)
 {
     // Still the same place and shape (a slot vector may have been reallocated or resized).
@@ -250,13 +330,22 @@ static void Compare(const Range& r, bool click)
         if (count != r.shape / 0x10000 || s >= count) return;
         U64 at = 0;
         unsigned elems = 0;
-        if (!Region(slots + (U64)s * SLOT_BYTES, region, &at, &elems) || at != r.at || elems != (r.shape & 0xFFFF)) return;
+        if (!Region(slots + (U64)s * SLOT_BYTES, region, &at, &elems) || elems != (r.shape & 0xFFFF)) return;
+        if (at != r.at) {
+            if (region == 1 && click && g_spent) {
+                std::vector<BYTE> current(r.bytes);
+                if (Copy(current.data(), (const void*)at, r.bytes)) CaptureStock(r, at, current.data());
+            }
+            return;
+        }
     }
     std::vector<BYTE> cur(r.bytes);
     if (!Copy(cur.data(), (const void*)r.at, r.bytes)) return;
     const BYTE* old = g_bytes.data() + r.copy;
     if (memcmp(cur.data(), old, r.bytes) == 0) return;
     std::vector<bool>& noise = NoiseOf(r);
+    if (click && r.kind == KIND_SLOT && r.base % SLOT_STRIDE == REGION_STRIDE &&
+        noise[8 / 4] && CaptureStock(r, r.at, cur.data())) return;
 
     SwitchMsg m;
     memset(&m, 0, sizeof(m));
@@ -265,6 +354,7 @@ static void Compare(const Range& r, bool click)
     m.shape = r.shape;
     bool haveRef = r.kind == KIND_WORLD;
     for (unsigned q = 0; q + 4 <= r.bytes; q += 4) {
+        if (StorageHeader(r.kind, r.base + q)) continue;
         unsigned wa = *(const unsigned*)(old + q), wb = *(const unsigned*)(cur.data() + q);
         if (wa == wb) continue;
         unsigned offset = r.base + q;
@@ -402,6 +492,9 @@ void BuildingSwitches_Before(bool simBusy)
     }
     g_click = Clicked();
     g_epoch = Commands_ApplyEpoch();
+    g_stockLoad = load;
+    g_stockTick = Determinism_StepCount();
+    if (g_click) World_Money(&g_rublesBefore, &g_dollarsBefore);
     g_worldFrame = true;
     if (!g_click && (++g_frame % SAMPLE_EVERY) != 0) return;
     g_taken = TakeSnapshot();
@@ -416,6 +509,12 @@ void BuildingSwitches_After(bool simBusy)
     if (!g_taken) return;
     g_taken = false;
     if (!same) return;
+    g_spent = false;
+    if (g_click) {
+        double rub, usd;
+        World_Money(&rub, &usd);
+        g_spent = rub < g_rublesBefore || usd < g_dollarsBefore;
+    }
     for (const Range& r : g_ranges) Compare(r, g_click);
 }
 
@@ -427,7 +526,8 @@ static U64 WordAddress(U64 building, const SwitchMsg& m, unsigned offset)
             if (offset >= w.at && offset + 4 <= w.at + w.size) return (U64)World() + offset;
         return 0;
     }
-    if (m.kind == KIND_BUILDING) return offset + 4 <= BUILDING_BYTES ? building + offset : 0;
+    if (StorageHeader(m.kind, offset)) return 0;
+    if (m.kind == KIND_BUILDING) return offset <= BUILDING_BYTES - 4 ? building + offset : 0;
     U64 slots = 0;
     unsigned count = SlotCount(building, &slots);
     unsigned s = offset / SLOT_STRIDE, region = (offset % SLOT_STRIDE) / REGION_STRIDE, local = offset % REGION_STRIDE;
@@ -452,6 +552,16 @@ bool BuildingSwitches_ApplyCommand(const void* data, size_t size)
         else if (!Commands_BuildingInArea(building)) why = "the building is outside the player's area";
         for (unsigned i = 0; i < m.count && !why; i++)
             if (m.words[i].offset % 4 || !WordAddress(building, m, m.words[i].offset)) why = "a word is not there (another shape here)";
+        if (!why && m.kind == KIND_SLOT && m.count == 1 && m.words[1].offset == STOCK_TAG) {
+            StockIdentity sent, here = {};
+            memcpy(&sent, &m.words[1], sizeof(sent));
+            unsigned offset = m.words[0].offset;
+            U64 address = WordAddress(building, m, offset);
+            if ((offset % SLOT_STRIDE) / REGION_STRIDE != 1 || offset % 16 != 8 || !address ||
+                !UniqueStock(address - offset % REGION_STRIDE, m.shape & 0xffff, (offset % REGION_STRIDE) / 16, here) ||
+                strncmp(sent.name, here.name, sizeof(sent.name)))
+                why = "the resource at that row differs";
+        }
         for (unsigned i = 0; i < m.count && !why; i++) {
             unsigned* p = (unsigned*)WordAddress(building, m, m.words[i].offset);
             if (*p != m.words[i].old && *p != m.words[i].now) differing++;
