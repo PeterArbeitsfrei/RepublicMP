@@ -503,6 +503,9 @@
     <ClInclude Include="transport\steam_lobby.h">
       <Filter>transport</Filter>
     </ClInclude>
+    <ClInclude Include="session\resync_timer.h">
+      <Filter>session</Filter>
+    </ClInclude>
     <ClInclude Include="session\save_sync.h">
       <Filter>session</Filter>
     </ClInclude>

@@ -22,7 +22,7 @@
 //    scope);
 //  - every LOCKSTEP_HASH_TICKS ticks each player sends its state summary
 //    (HASH, determinism/state_hash) and the host compares it with its own;
-//    the first difference is reported to everyone;
+//    the first difference and subsequent recovery are reported to everyone;
 //  - a player that leaves is dropped and the others go on; the host sends the
 //    player list (names, ping, how far behind) to everyone once a second.
 //
@@ -74,8 +74,9 @@ void LockstepNet_SetMoneyTolerance(bool on);
 bool LockstepNet_GetMoneyTolerance();
 // Host: the players connected now.
 int LockstepNet_PeerCount();
-// The first state difference found (host; the players get it from the host), or "".
-const char* LockstepNet_Desync();
+// First difference still pending, or "". Snapshot valid until the next call
+// on this thread. Optional start time uses the local GetTickCount64 clock.
+const char* LockstepNet_Desync(ULONGLONG* since = nullptr);
 // Host: the last tick whose state summaries matched with every player (0 = none compared yet).
 unsigned long long LockstepNet_LastMatchedTick();
 
