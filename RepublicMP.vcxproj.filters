@@ -629,6 +629,9 @@
     <ClInclude Include="lockstep\vehicle_switches.h">
       <Filter>lockstep</Filter>
     </ClInclude>
+    <ClInclude Include="lockstep\building_sign.h">
+      <Filter>lockstep</Filter>
+    </ClInclude>
     <ClInclude Include="lockstep\building_switches.h">
       <Filter>lockstep</Filter>
     </ClInclude>

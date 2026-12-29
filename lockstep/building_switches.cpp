@@ -5,6 +5,7 @@
 #include "commands.h"
 #include "world_refs.h"
 #include "building_settings.h"
+#include "building_sign.h"
 #include "../determinism/determinism.h"
 #include <string.h>
 #include <vector>
@@ -28,7 +29,7 @@
 #define NAME_END (0x114 + 0x80)
 #define SAMPLE_EVERY 16
 
-enum { KIND_BUILDING = 0, KIND_SLOT = 1, KIND_WORLD = 2 };
+enum { KIND_BUILDING = 0, KIND_SLOT = 1, KIND_WORLD = 2, KIND_SIGN = 3 };
 static const char* const kKindText[3] = { "building", "storage slot", "world setting" };
 
 // A slot's regions: 0 its own bytes, 1 the +00 entries, 2 the +18 entries, 3 the +30 words.
@@ -55,17 +56,26 @@ struct SwitchMsg {
     RouteRef building; // none for the world
     unsigned kind;
     unsigned shape;    // slot words: the slot count * 0x10000 + the region's element count
-    unsigned count;
+    unsigned count; // KIND_SIGN: UTF-16 length including NUL in words, no offsets
     SwitchWord words[MAX_WORDS];
 };
 #pragma pack(pop)
 
+static BYTE* World() { return g_exeBase + WORLD_RVA; }
+
+static BuildingSign::Queue g_signQueue;
+static void RefreshSign(U64 building)
+{
+    if (!BuildingSign::Request(g_signQueue, World(), building))
+        Logf("republicmp  SWITCH: sign text applied but its redraw was not queued");
+}
+
 void BuildingSwitches_Bind(const ModHost* host)
 {
     ModHost_Bind(host);
+    g_signQueue = BuildingSign::Resolve(g_exeBase, g_exeSize);
+    if (!g_signQueue.push) Logf("republicmp  SWITCH: sign editor unrecognized - sign text only");
 }
-
-static BYTE* World() { return g_exeBase + WORLD_RVA; }
 
 static bool Copy(void* to, const void* from, size_t n)
 {
@@ -240,6 +250,59 @@ static void Submit(const SwitchMsg& m)
     Commands_Submit(LS_CMD_BUILDING_SWITCH, &m, sizeof(m));
 }
 
+// Unlike an ordinary switch, the complete sign is one edit. Its first
+// and last 16 bits share words with unrelated fields. Leave those fields
+// to the comparison below. Never send unused text after the first NUL.
+static void CaptureSign(const Range& r, const BYTE* old, BYTE* cur)
+{
+    using namespace BuildingSign;
+    if (memcmp(old + at, cur + at, bytes) == 0) return;
+    wchar_t text[chars];
+    memcpy(text, cur + at, bytes);
+    memcpy(cur + at, old + at, bytes);
+    SwitchMsg m = {};
+    if (!GuardedRef(r.building, m.building) || m.building.check != *(const unsigned*)old ||
+        !Copy((void*)(r.at + at), old + at, bytes)) return;
+    unsigned n = 0;
+    while (n < chars && text[n]) ++n;
+    if (n == chars || !memcmp(old + at, text, (n + 1) * 2)) return;
+    m.kind = KIND_SIGN;
+    m.count = n + 1; // UTF-16 units including NUL, in the existing payload
+    static_assert(sizeof(text) <= sizeof(m.words));
+    memcpy(m.words, text, n * 2);
+    Submit(m);
+}
+
+static bool ApplySign(const SwitchMsg& m)
+{
+    using namespace BuildingSign;
+    if (m.building.list || m.shape || !m.count || m.count > chars) return false;
+    wchar_t text[chars] = {};
+    memcpy(text, m.words, m.count * 2);
+    if (text[m.count - 1] || wcslen(text) != m.count - 1) return false;
+    __try {
+        U64 building = Ref_BuildingAt(m.building);
+        if (!building || !Commands_BuildingInArea(building)) return false;
+        memcpy((void*)(building + at), text, bytes);
+        RefreshSign(building);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    Logf("republicmp  SWITCH: building sign (%u characters): made", m.count - 1);
+    return true;
+}
+
+// Ordinary switches can still change the flags beside the text. They
+// must never restore even a single character from an older sign.
+static unsigned SwitchMask(unsigned kind, unsigned offset)
+{
+    using namespace BuildingSign;
+    if (kind != KIND_BUILDING || offset < at - 2 || offset >= at + bytes) return ~0u;
+    if (offset == at - 2) return 0x0000ffffu;
+    if (offset == at + bytes - 2) return 0xffff0000u;
+    return 0;
+}
+
 static void Compare(const Range& r, bool click)
 {
     // Still the same place and shape (a slot vector may have been reallocated or resized).
@@ -264,6 +327,10 @@ static void Compare(const Range& r, bool click)
     m.kind = r.kind;
     m.shape = r.shape;
     bool haveRef = r.kind == KIND_WORLD;
+    if (click && r.kind == KIND_BUILDING) {
+        if (memcmp(old, cur.data(), 4)) return; // address reused by another building
+        CaptureSign(r, old, cur.data());
+    }
     for (unsigned q = 0; q + 4 <= r.bytes; q += 4) {
         unsigned wa = *(const unsigned*)(old + q), wb = *(const unsigned*)(cur.data() + q);
         if (wa == wb) continue;
@@ -308,7 +375,8 @@ static void Compare(const Range& r, bool click)
         }
         // Put back at once: the clicking PC's simulation never sees it before the command.
         *(unsigned*)(r.at + q) = wa;
-        m.words[m.count++] = { offset, wa, wb };
+        unsigned mask = SwitchMask(r.kind, offset);
+        m.words[m.count++] = { offset, wa & mask, wb & mask };
         if (m.count == MAX_WORDS) {
             Submit(m);
             m.count = 0;
@@ -443,6 +511,7 @@ bool BuildingSwitches_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(SwitchMsg)) return false;
     SwitchMsg m;
     memcpy(&m, data, sizeof(m));
+    if (m.kind == KIND_SIGN) return ApplySign(m);
     if (m.kind > KIND_WORLD || !m.count || m.count > MAX_WORDS) return false;
     const char* why = nullptr;
     unsigned differing = 0;
@@ -451,11 +520,13 @@ bool BuildingSwitches_ApplyCommand(const void* data, size_t size)
         if (m.kind != KIND_WORLD && !building) why = "the building is gone";
         else if (!Commands_BuildingInArea(building)) why = "the building is outside the player's area";
         for (unsigned i = 0; i < m.count && !why; i++)
-            if (m.words[i].offset % 4 || !WordAddress(building, m, m.words[i].offset)) why = "a word is not there (another shape here)";
+            if (m.words[i].offset % 4 || !SwitchMask(m.kind, m.words[i].offset) ||
+                !WordAddress(building, m, m.words[i].offset)) why = "a word is not there (another shape here)";
         for (unsigned i = 0; i < m.count && !why; i++) {
             unsigned* p = (unsigned*)WordAddress(building, m, m.words[i].offset);
-            if (*p != m.words[i].old && *p != m.words[i].now) differing++;
-            *p = m.words[i].now;
+            unsigned mask = SwitchMask(m.kind, m.words[i].offset);
+            if ((*p & mask) != m.words[i].old && (*p & mask) != m.words[i].now) differing++;
+            *p = (*p & ~mask) | (m.words[i].now & mask);
             if (m.kind == KIND_WORLD) // the session's value from now on
                 for (int k = 0; k < g_worldCount; k++)
                     if (g_worldAt[k] == m.words[i].offset) {
