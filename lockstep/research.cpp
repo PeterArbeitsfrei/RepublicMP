@@ -4,6 +4,7 @@
 #include "research.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../determinism/determinism.h"
 #include <string.h>
 #include <vector>
 
@@ -22,13 +23,14 @@ struct ResearchMsg {
     unsigned index;   // the entry
     unsigned count;   // the list's size (the shape must match)
     unsigned start;   // 1: the building starts it, 0: suspended
-    RouteRef building;
+    RouteRef building; // starting lab, or the one the player asked to suspend
 };
 #pragma pack(pop)
 
 static std::vector<U64> g_held;
 static bool g_taken = false;
 static unsigned long long g_epoch = 0;
+static unsigned g_load;
 
 void Research_Bind(const ModHost* host)
 {
@@ -122,9 +124,10 @@ static bool Clicked()
 void Research_Before(bool simBusy)
 {
     g_taken = false;
-    if (simBusy || !Commands_TakeUi() || !Clicked()) return;
-    if (!ReadBuildings(g_held) || g_held.empty()) return;
+    if (simBusy || !Commands_TakeUi() || !Clicked() || Determinism_WorldLoading()) return;
+    g_load = Determinism_WorldLoads();
     g_epoch = Commands_ApplyEpoch();
+    if (!ReadBuildings(g_held) || g_held.empty()) return;
     g_taken = true;
 }
 
@@ -132,7 +135,8 @@ void Research_After(bool simBusy)
 {
     if (!g_taken) return;
     g_taken = false;
-    if (simBusy || !Commands_TakeUi() || Commands_ApplyEpoch() != g_epoch) return;
+    if (simBusy || !Commands_TakeUi() || Commands_ApplyEpoch() != g_epoch ||
+        Determinism_WorldLoading() || Determinism_WorldLoads() != g_load) return;
     std::vector<U64> now;
     if (!ReadBuildings(now) || now.size() != g_held.size()) return; // the list changed shape: not compared
     for (unsigned i = 0; i < now.size(); i++) {
@@ -145,8 +149,8 @@ void Research_After(bool simBusy)
         m.count = (unsigned)now.size();
         m.start = now[i] ? 1 : 0;
         m.building = kNoRef;
-        if (now[i] && !GuardedRef(now[i], m.building)) {
-            Logf("republicmp  RESEARCH: entry %u was started by a building that is not in the world's list - nothing is done", i);
+        if (!GuardedRef(m.start ? now[i] : g_held[i], m.building)) {
+            Logf("republicmp  RESEARCH: entry %u refers to a building no longer in the world - nothing is done", i);
             continue;
         }
         Commands_Submit(LS_CMD_RESEARCH, &m, sizeof(m));
@@ -168,10 +172,11 @@ bool Research_ApplyCommand(const void* data, size_t size)
     unsigned count = 0;
     U64 building = 0;
     if (!Entries(&begin, &count) || count != m.count) why = "the research list differs here";
-    else if (m.start && !(building = GuardedAt(m.building))) why = "the building is gone";
+    else if (!(building = GuardedAt(m.building))) why = "the building is gone";
+    else if (!m.start && building != ReadBuilding(m.index)) why = "another lab took over or the project stopped";
     else if (!Commands_BuildingInArea(building) || !Commands_BuildingInArea(ReadBuilding(m.index)))
         why = "a building is outside the player's area"; // theirs, or the entry another republic researches
-    else if (!WriteBuilding(m.index, building)) why = "a fault while writing";
+    else if (!WriteBuilding(m.index, m.start ? building : 0)) why = "a fault while writing";
     if (m.start)
         Logf("republicmp  RESEARCH: entry %u started by building #%d: %s", m.index, m.building.place, why ? why : "made");
     else
