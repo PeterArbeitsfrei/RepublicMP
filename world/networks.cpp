@@ -783,7 +783,8 @@ static bool ApplySegment(const NetSegment& seg, bool* outEngineAccepted)
 // ---------------------------------------------------------------------------
 
 // Unique local segment matching the piece by node positions and point count, in
-// either orientation. Caller wraps in __try.
+// either orientation. Caller wraps in __try. Only a named demolition
+// with its own cut endpoints can ignore the orientation (null outReversed).
 static __int64 FindLocalSegment(__int64 manager, const NetPiece& piece, bool* outReversed)
 {
     RoadIdentity::Match match = {};
@@ -799,13 +800,14 @@ static __int64 FindLocalSegment(__int64 manager, const NetPiece& piece, bool* ou
         if (!n0 || !n1) continue;
         int order = RoadIdentity::Order(piece.segStart, piece.segEnd, (const float*)(n0 + NODE_POS_OFFSET),
                                         (const float*)(n1 + NODE_POS_OFFSET));
+        if (!outReversed && order == RoadIdentity::Both) order = RoadIdentity::Forward;
         if (!match.Add(seg, order)) return 0;
     }
-    *outReversed = match.reversed;
+    if (outReversed) *outReversed = match.reversed;
     return match.edge;
 }
 
-// The first pass over an upgrade or a demolition checks every target
+// The first pass over an upgrade checks every target
 // before any piece of the path is changed.
 static __int64 CheckPiece(const NetCategoryInfo* info, const NetPiece& piece)
 {
@@ -1022,8 +1024,9 @@ static __int64 FindCheckedSegment(__int64 manager, unsigned check)
     memcpy(piece.segStart, (const void*)(*(__int64*)(seg + SEG_NODE0_OFFSET) + NODE_POS_OFFSET), 12);
     memcpy(piece.segEnd, (const void*)(*(__int64*)(seg + SEG_NODE1_OFFSET) + NODE_POS_OFFSET), 12);
     piece.segPointCount = (int)((*(__int64*)(seg + SEG_POINTS_END_OFFSET) - *(__int64*)(seg + SEG_POINTS_BEGIN_OFFSET)) / 0x18);
-    bool reversed = false;
-    return FindLocalSegment(manager, piece, &reversed) == seg ? seg : 0;
+    // A unique loop has no direction. AdoptSenderRange checks both cut
+    // endpoints and orders their indices. A second match still fails here.
+    return FindLocalSegment(manager, piece, nullptr) == seg ? seg : 0;
 }
 
 // The only segment of the manager that has both `a` and `b` on it (nodes or
@@ -1531,18 +1534,17 @@ static bool ApplyDemolishInner(const NetDemolishMsg& m, bool* outRemoved)
     return !threw;
 }
 
-// The preceding commit may have moved the edge in the list. Find it
-// again and arm exactly that segment, from node to node.
-static bool ApplyDemolishPiece(const NetCategoryInfo* info, int category, const NetPiece& piece)
+// Whole-segment demolition first resolves a piece by its endpoints, then
+// the actual tool uses the edge check. Require both to name the same road
+// during preflight, before an earlier piece can change the network.
+static __int64 ResolveDemolishPiece(const NetCategoryInfo* info, const NetPiece& piece, NetDemolishMsg& one)
 {
-    NetDemolishMsg one = {};
-    one.category = category;
     __try {
         __int64 manager = *(__int64*)(GetWorldThisPtr() + info->managerOffset);
         bool reversed = false;
         __int64 seg = manager ? FindLocalSegment(manager, piece, &reversed) : 0;
-        if (!seg || !Networks_EdgeIdentity(manager, seg, &one.edgeIndex, &one.edgeCheck)) return false;
-
+        if (!seg || !Networks_EdgeIdentity(manager, seg, &one.edgeIndex, &one.edgeCheck) ||
+            FindCheckedSegment(manager, one.edgeCheck) != seg) return 0;
         const NetPoint* pts = *(const NetPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
         const float* n0 = (const float*)(*(__int64*)(seg + SEG_NODE0_OFFSET) + NODE_POS_OFFSET);
         const float* n1 = (const float*)(*(__int64*)(seg + SEG_NODE1_OFFSET) + NODE_POS_OFFSET);
@@ -1551,9 +1553,18 @@ static bool ApplyDemolishPiece(const NetCategoryInfo* info, int category, const 
         memcpy(one.rangeA, n0, 12);
         memcpy(one.rangeB, n1, 12);
         one.hasRange = 1;
+        return seg;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return 0;
     }
+}
+
+static bool ApplyDemolishPiece(const NetCategoryInfo* info, int category, const NetPiece& piece)
+{
+    // Re-resolve after every commit. Never keep native pointers across edits.
+    NetDemolishMsg one = {};
+    one.category = category;
+    if (!ResolveDemolishPiece(info, piece, one)) return false;
     bool removed = false;
     return ApplyDemolish(one, &removed) && removed;
 }
@@ -1564,7 +1575,10 @@ static bool ApplyDemolishPieces(const NetDemolishMsg& m, bool* outRemoved)
     const NetCategoryInfo* info = Networks_GetCategoryInfo(m.category);
     if (!info || !info->enabled) return false;
     int done = RoadIdentity::ApplyBatch(m.pieces, m.pieceCount,
-        [&](int i) { return CheckPiece(info, m.pieces[i]); },
+        [&](int i) {
+            NetDemolishMsg one = {};
+            return ResolveDemolishPiece(info, m.pieces[i], one);
+        },
         [&](int i) { return ApplyDemolishPiece(info, m.category, m.pieces[i]); });
     Logf("republicmp  NETWORKS: command demolish %s applied %d/%d piece(s)", info->name, done, m.pieceCount);
     *outRemoved = done > 0 && done == m.pieceCount;
