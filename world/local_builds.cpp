@@ -434,8 +434,8 @@ static bool ReadDemolishRange(__int64 manager, float a[3], float b[3])
 // included. Three kinds: a demolition with terrain_demolish (a cut the hook
 // cannot read - the cursor on a hovered node - goes with the hovered node or
 // edge), an upgrade, or a segment.
-// A commit the engine marked invalid builds nothing anywhere. True when the
-// commit was taken (the original is then not called).
+// A commit the engine marked invalid builds nothing anywhere. Even a failed
+// capture consumes the commit: the original must not run on this PC alone.
 static NetSegmentMsg g_commandSegment; // ~48 KB: main thread only
 
 // Lockstep: the demolition tool commits every frame while the button is held
@@ -524,7 +524,7 @@ static bool SegmentListed(__int64 manager, __int64 seg)
     return false;
 }
 
-static bool TakeCommitAsCommand(__int64 manager, int category)
+static void TakeCommitAsCommand(__int64 manager, int category)
 {
     __try {
         if (IsDemolishToolActive()) {
@@ -537,11 +537,10 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
                 static int s_logged = 0;
                 if (s_logged < 20) {
                     ++s_logged;
-                    __int64 seg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
                     Logf("republicmp  LOCKSTEP: bulldozer on %s - no piece picked under the cursor (segment %s), nothing removed",
                          Networks_GetCategoryInfo(category)->name, !seg ? "none" : SegmentListed(manager, seg) ? "listed" : "not in the network");
                 }
-                return true;
+                return;
             }
             bool listed = multi || SegmentListed(manager, seg);
             NetDemolishMsg m = {};
@@ -575,7 +574,7 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
                 }
                 if (haveHover && !DemolishAlreadySent(m, 0, 0, 0, &s_hover.hover))
                     Commands_Submit(LS_CMD_NET_DEMOLISH, &s_hover, sizeof(s_hover));
-                return true;
+                return;
             }
             if (m.hasRange) {
                 if (!DemolishAlreadySent(m, seg, *(int*)(manager + MGR_UPG_RANGE_START_OFFSET),
@@ -602,7 +601,7 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
                 NoteCommitSkip(category, "lockstep: the demolition piece cannot be read (count, range start, range end)", count,
                                *(int*)(manager + MGR_UPG_RANGE_START_OFFSET), *(int*)(manager + MGR_UPG_RANGE_END_OFFSET));
             }
-            return true;
+            return;
         }
         if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0) {
             NetUpgradeMsg m = {};
@@ -621,17 +620,15 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
                                m.newType, *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET),
                                *(int*)(manager + MGR_UPG_PATH_INDEX_OFFSET));
             }
-            return true;
+            return;
         }
         memset(&g_commandSegment, 0, sizeof(g_commandSegment));
         if (FillSegment(manager, category, g_commandSegment.seg)) {
             g_commandSegment.mode = BuildMode_Read();
             Commands_Submit(LS_CMD_SEGMENT, &g_commandSegment, sizeof(g_commandSegment));
         }
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         NoteCommitSkip(category, "lockstep: exception reading the commit - not made", -1, -1, -1);
-        return true;
     }
 }
 
@@ -665,40 +662,52 @@ static bool CommitRefusedHere(__int64 manager, int category)
     }
 }
 
-// Entry of FUN_140518a80. In a session a tool's commit becomes a command
-// (TakeCommitAsCommand); otherwise the original runs unchanged, unless the
-// area rule refuses it.
+// The category lookup covers only the networks with a command format.
+// A manager outside that list can still be a real network. Use the world's
+// table (as in lockstep/cancel_tool.cpp), not the current tool name alone:
+// the engine can use scratch managers while showing a local preview.
+static bool UncarriedWorldEdit(__int64 world, __int64 manager)
+{
+    if (!world || !manager) return false;
+    __try {
+        // The bulldozer arms a cut only when it picked a piece. A preview
+        // with neither an upgrade nor a valid route has nothing to apply.
+        bool armed = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0;
+        if (IsDemolishToolActive()) return armed;
+        if (!armed && *(unsigned char*)(manager + MGR_VALID_OFFSET) != 1) return false;
+        int count = *(int*)(world + 0x14034);
+        if (count <= 0 || count > 64) return false;
+        for (int i = 0; i < count; ++i)
+            if (*(__int64*)(world + 0x14038 + i * 0x50) == manager) return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+// Entry of FUN_140518a80. Tool wrappers commit with p2 == 0. A placement's
+// access roads and a demolition's side effects belong to the parent action.
 void HookedRoadCommit(__int64 manager,
                       unsigned __int64 p2, unsigned __int64 p3,
                       unsigned __int64 p4, unsigned int p5,
                       unsigned __int64 p6, unsigned __int64 p7)
 {
-    int category = Networks_CategoryForManager(GetPlacementManagerThisPtr(), manager);
-    bool own = category >= 0 && p2 == 0 && !Networks_IsApplyingCommand() && !DemolishHook_InDemolish() &&
-               InterlockedCompareExchange(&g_buildingPlacementDepth, 0, 0) == 0;
-    if (own && Commands_TakeLocal() && TakeCommitAsCommand(manager, category)) return;
-    if (own && CommitRefusedHere(manager, category)) return;
-    // A tool commit on a carried network that is not taken (p2 set, inside a
-    // placement, or while a command is made) runs natively: said in the log
-    // when no command is being made, as then it is made on this PC only.
-    if (category >= 0 && !own && Commands_TakeLocal() && !Networks_IsApplyingCommand() && !Commands_Applying()) {
-        static int s_local = 0;
-        if (s_local < 20) {
-            ++s_local;
-            Logf("republicmp  LOCKSTEP: %s commit outside the capture (p2 %llu, in a placement %d, demolish %d) - made on this PC only",
-                 Networks_GetCategoryInfo(category)->name, p2, InterlockedCompareExchange(&g_buildingPlacementDepth, 0, 0) != 0,
-                 DemolishHook_InDemolish() ? 1 : 0);
-        }
-    }
-    // A bulldozer commit on a network this mod does not carry is made on this
-    // PC only: said in the log, as the other PCs keep the piece.
-    if (category < 0 && Commands_TakeLocal() && IsDemolishToolActive()) {
-        static int s_logged = 0;
-        if (s_logged < 20) {
-            ++s_logged;
-            Logf("republicmp  LOCKSTEP: bulldozer on a network this mod does not carry (manager %p) - made on this PC only",
-                 (void*)manager);
-        }
+    if (p2 == 0 && !Networks_IsApplyingCommand() && !DemolishHook_InDemolish() && !LocalBuilds_InBuildingPlacement()) {
+        __int64 world = GetPlacementManagerThisPtr();
+        int category = Networks_CategoryForManager(world, manager);
+        if (Commands_TakeLocal()) {
+            if (category >= 0) {
+                TakeCommitAsCommand(manager, category);
+                return;
+            }
+            if (UncarriedWorldEdit(world, manager)) {
+                static int s_logged = 0;
+                if (s_logged < 20) {
+                    ++s_logged;
+                    Logf("republicmp  LOCKSTEP: unsupported network commit (manager %p) - made nowhere", (void*)manager);
+                }
+                return;
+            }
+        } else if (category >= 0 && CommitRefusedHere(manager, category)) return;
     }
     g_origRoadCommit(manager, p2, p3, p4, p5, p6, p7);
 }
