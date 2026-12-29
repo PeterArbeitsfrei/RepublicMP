@@ -23,6 +23,7 @@
 #define TYPES 0x12840       // world: vehicle types (0x9f08 each), the name at +200
 #define TYPE_STRIDE 0x9F08
 #define TYPE_NAME 0x200
+#define TYPE_NAME_BYTES 64 // same bound as the Workshop vehicle name check
 #define MAGIC 0x31515250
 
 #pragma pack(push, 1)
@@ -30,8 +31,8 @@ struct PlanMsg {
     unsigned magic;
     RouteRef factory;
     unsigned index;     // the entry's place in the queue
-    unsigned typeIndex; // its type's place in world +12840
-    unsigned typeCheck; // a hash of the type's name
+    unsigned entries;   // a removal shifts even identical orders into this row
+    char typeName[TYPE_NAME_BYTES];
     int variant;
 };
 #pragma pack(pop)
@@ -43,31 +44,27 @@ void PlanRemove_Bind(const ModHost* host)
 
 static U64 Q(U64 at) { return *(U64*)at; }
 
-static unsigned TypeCheck(U64 type)
-{
-    unsigned h = 2166136261u;
-    const BYTE* name = (const BYTE*)(type + TYPE_NAME);
-    for (int i = 0; i < 64 && name[i]; i++) {
-        h ^= name[i];
-        h *= 16777619u;
-    }
-    return h | 1u;
-}
-
-static bool Entry(U64 factory, unsigned index, U64& at)
+static bool Entry(U64 factory, unsigned index, U64& at, unsigned& entries)
 {
     U64 begin = Q(factory + QUEUE), end = Q(factory + QUEUE + 8);
-    if (end < begin || (end - begin) % ENTRY_BYTES || (end - begin) / ENTRY_BYTES > MAX_ENTRIES || index >= (end - begin) / ENTRY_BYTES)
+    if (!begin || end < begin || (end - begin) % ENTRY_BYTES || (end - begin) / ENTRY_BYTES > MAX_ENTRIES)
         return false;
+    entries = (unsigned)((end - begin) / ENTRY_BYTES);
+    if (index >= entries) return false;
     at = begin + (U64)index * ENTRY_BYTES;
     return true;
 }
 
-static bool TypeIndex(U64 type, unsigned& index)
+// Validate the queued type against this PC's table, but compare only its
+// complete name. Neither the table index nor bytes past the NUL are shared.
+static bool ReadTypeName(U64 type, char (&name)[TYPE_NAME_BYTES])
 {
     U64 begin = Q((U64)(g_exeBase + WORLD_RVA) + TYPES), end = Q((U64)(g_exeBase + WORLD_RVA) + TYPES + 8);
-    if (!type || !begin || type < begin || type >= end || (type - begin) % TYPE_STRIDE) return false;
-    index = (unsigned)((type - begin) / TYPE_STRIDE);
+    if (!begin || type < begin || type >= end || end - type < TYPE_STRIDE || (type - begin) % TYPE_STRIDE) return false;
+    const char* text = (const char*)(type + TYPE_NAME);
+    size_t n = strnlen_s(text, sizeof(name));
+    if (!n || n == sizeof(name)) return false;
+    memcpy(name, text, n + 1);
     return true;
 }
 
@@ -82,11 +79,11 @@ static BYTE __cdecl Capture(U64 factory, U64 offset, U64 window)
     __try {
         U64 at = 0;
         if (offset % ENTRY_BYTES || !Ref_Building(factory, m.factory)) why = "the factory is not in the world's list";
-        else if (!Entry(factory, (unsigned)(offset / ENTRY_BYTES), at)) why = "the entry";
-        else if (!TypeIndex(Q(at), m.typeIndex)) why = "the entry's type";
+        else if (offset / ENTRY_BYTES >= MAX_ENTRIES || !Entry(factory, (unsigned)(offset / ENTRY_BYTES), at, m.entries))
+            why = "the entry";
+        else if (!ReadTypeName(Q(at), m.typeName)) why = "the entry's type";
         else {
             m.index = (unsigned)(offset / ENTRY_BYTES);
-            m.typeCheck = TypeCheck(Q(at));
             m.variant = *(int*)(at + 8);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -102,19 +99,20 @@ bool PlanRemove_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(PlanMsg)) return false;
     PlanMsg m;
     memcpy(&m, data, sizeof(m));
-    if (m.magic != MAGIC || m.index >= MAX_ENTRIES) return false;
+    if (m.magic != MAGIC || m.index >= m.entries || m.entries > MAX_ENTRIES) return false;
     const char* why = nullptr;
     __try {
         U64 factory = Ref_BuildingAt(m.factory), at = 0;
-        unsigned typeIndex = 0;
+        unsigned entries = 0;
+        char name[TYPE_NAME_BYTES];
         if (!factory) why = "the factory is gone";
         else if (!Commands_BuildingInArea(factory)) why = "the factory is outside the player's area";
-        else if (!Entry(factory, m.index, at) || !TypeIndex(Q(at), typeIndex) || typeIndex != m.typeIndex ||
-                 TypeCheck(Q(at)) != m.typeCheck || *(int*)(at + 8) != m.variant)
+        else if (!Entry(factory, m.index, at, entries) || entries != m.entries ||
+                 !ReadTypeName(Q(at), name) || strncmp(name, m.typeName, sizeof(name)) || *(int*)(at + 8) != m.variant)
             why = "the entry differs here";
         else {
             // 798cd5..798cf3: the entry erased (its count may have moved with production).
-            memmove((void*)at, (void*)(at + ENTRY_BYTES), (size_t)(Q(factory + QUEUE + 8) - (at + ENTRY_BYTES)));
+            memmove((void*)at, (void*)(at + ENTRY_BYTES), (size_t)(entries - m.index - 1) * ENTRY_BYTES);
             *(U64*)(factory + QUEUE + 8) -= ENTRY_BYTES;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
