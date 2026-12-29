@@ -31,7 +31,9 @@ void Presence_Receive(int player, int kind, const float pos[3], const char* nick
 bool Presence_GetShowCursors();
 void Presence_SetShowCursors(bool on);
 int Presence_GetPingKey(); // a virtual-key code
-// false: not a key for pinging (the left and right mouse buttons, Esc, Insert).
+// Both bindings exclude the left and right mouse buttons, Esc, Insert and
+// any key also activating the other action (other = 0 for the initial ping).
+bool Presence_KeyAllowed(int vk, int other);
 bool Presence_SetPingKey(int vk);
 // A key's name for the window ("~", "F5", "Mouse 4"...), ASCII.
 void Presence_KeyName(int vk, char* out, size_t outSize);

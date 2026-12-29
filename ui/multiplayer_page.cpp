@@ -457,7 +457,7 @@ static void SessionKeys(float x, float y, float s)
         bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (down && !s_keyDown[vk] &&
             (vk == VK_ESCAPE ||
-             (s_keyWaiting == 1 ? vk != Chat_GetKey() && Presence_SetPingKey(vk) : Chat_SetKey(vk)))) {
+             (s_keyWaiting == 1 ? Presence_SetPingKey(vk) : Chat_SetKey(vk)))) {
             s_keyWaiting = 0;
             break;
         }
