@@ -7,7 +7,8 @@
 // vehicle, on the clicking PC only. Around the interface routine, on frames
 // with a click (or Enter) over the interface, every vehicle and those records
 // are copied and compared afterwards; the changed words are put back at once
-// and one command per vehicle writes them on every PC at the boundary. Words
+// and replay writes them on every PC at the boundary. The complete vehicle
+// name and custom-name flag travel together, even for a one-letter edit. Words
 // that hold heap addresses are not carried (reported). Words the interface
 // changes on frames without a click are its own noise: they are learned from
 // sampled frames, left out and reported once (they would change one PC only).

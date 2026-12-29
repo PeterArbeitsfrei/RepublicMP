@@ -21,11 +21,14 @@
 #define MAX_RECORDS 256
 #define MAX_VEHICLES 16384
 #define MAX_WORDS 60
-#define NAME_FLAG 0x108          // a vehicle's custom-name flag and its name (0x40 characters at +0x10a): text
-#define NAME_END ((0x10A + 0x40 + 3) & ~3u)
+#define NAME_FLAG 0x108          // one byte, +109 is unrelated
+#define NAME_AT 0x10A
+#define NAME_CHARS 0x40          // UTF-16 units including the terminator
+#define NAME_END (NAME_AT + NAME_CHARS * sizeof(wchar_t))
 #define SAMPLE_EVERY 16
 
 enum { KIND_VEHICLE = 0, KIND_STOP = 1, KIND_CARGO = 2, KIND_COUNT = 3 };
+enum { KIND_NAME = 3 }; // command only, no additional snapshot
 static const unsigned kListAt[KIND_COUNT] = { 0, STOPS_LIST, CARGO_LIST };
 static const unsigned kRecordBytes[KIND_COUNT] = { VEHICLE_BYTES, STOP_BYTES, CARGO_BYTES };
 static const char* const kKindText[KIND_COUNT] = { "vehicle", "stop record", "cargo record" };
@@ -37,7 +40,7 @@ struct SwitchWord {
 struct SwitchMsg {
     RouteRef vehicle;
     unsigned kind;
-    unsigned records; // record kinds: the list's length (the shape must match)
+    unsigned records; // list length for record kinds, custom-name flag for KIND_NAME
     unsigned count;
     SwitchWord words[MAX_WORDS];
 };
@@ -124,10 +127,11 @@ static bool TakeSnapshot()
     return true;
 }
 
-static bool GuardedRef(U64 vehicle, RouteRef& r)
+static bool GuardedRef(const Snap& s, RouteRef& r)
 {
     __try {
-        return Ref_Vehicle(vehicle, r);
+        // A replacement at the same address must not get the old vehicle's bytes.
+        return Ref_Vehicle(s.vehicle, r) && r.check == *(const unsigned*)(g_bytes.data() + s.at[KIND_VEHICLE] + 4);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -139,9 +143,13 @@ static bool PointerLike(U64 v)
     return (high >= 0x100 && high <= 0x7FFF) || Host_LowHeapPointer(v); // under Wine heaps can lie below 4 GB
 }
 
-static bool TextWord(int kind, unsigned offset)
+// Only +109 and +18a..+18b belong to ordinary switches in the edge words.
+static unsigned SwitchMask(unsigned kind, unsigned offset)
 {
-    return kind == KIND_VEHICLE && offset >= NAME_FLAG && offset < NAME_END;
+    if (kind != KIND_VEHICLE || offset < NAME_FLAG || offset >= NAME_END) return ~0u;
+    if (offset == NAME_FLAG) return 0x0000ff00u;
+    if (offset == NAME_END - 2) return 0xffff0000u;
+    return 0;
 }
 
 // A stop record's lists (each half's +8 pairs and +38..+c8 lists): heap links,
@@ -163,6 +171,47 @@ static void Submit(const SwitchMsg& m)
     Commands_Submit(LS_CMD_VEHICLE_SWITCH, &m, sizeof(m));
 }
 
+// Capture the whole edit before pointer filtering. A trailing Cyrillic letter
+// followed by NUL can look like the upper half of a heap address.
+static void CaptureName(const Snap& s, const BYTE* old, const BYTE* cur)
+{
+    wchar_t text[NAME_CHARS];
+    BYTE flag = cur[NAME_FLAG];
+    if (flag == old[NAME_FLAG] && !memcmp(old + NAME_AT, cur + NAME_AT, sizeof(text))) return;
+    SwitchMsg m = {};
+    if (!GuardedRef(s, m.vehicle) || !Copy((void*)(s.vehicle + NAME_FLAG), old + NAME_FLAG, 1) ||
+        !Copy((void*)(s.vehicle + NAME_AT), old + NAME_AT, sizeof(text))) return;
+    memcpy(text, cur + NAME_AT, sizeof(text));
+    unsigned n = 0;
+    while (n < NAME_CHARS && text[n]) ++n;
+    if (n == NAME_CHARS || flag > 1) return;
+    if (flag == old[NAME_FLAG] && !memcmp(old + NAME_AT, text, (n + 1) * sizeof(wchar_t))) return;
+    m.kind = KIND_NAME;
+    m.records = flag;
+    m.count = n + 1; // UTF-16 units including NUL, with zeroed tail
+    static_assert(sizeof(text) <= sizeof(m.words));
+    memcpy(m.words, text, n * sizeof(wchar_t));
+    Submit(m);
+}
+
+static bool ApplyName(const SwitchMsg& m)
+{
+    if (m.vehicle.list || m.records > 1 || !m.count || m.count > NAME_CHARS) return false;
+    wchar_t text[NAME_CHARS] = {};
+    memcpy(text, m.words, m.count * sizeof(wchar_t));
+    if (text[m.count - 1] || wcslen(text) != m.count - 1) return false;
+    __try {
+        U64 vehicle = Ref_VehicleAt(m.vehicle);
+        if (!vehicle || !Commands_VehicleInArea(vehicle)) return false;
+        memcpy((void*)(vehicle + NAME_AT), text, sizeof(text));
+        *(BYTE*)(vehicle + NAME_FLAG) = (BYTE)m.records;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    Logf("republicmp  SWITCH: name of vehicle #%d (%u characters): made", m.vehicle.place, m.count - 1);
+    return true;
+}
+
 // Compares one record kind of one vehicle; on a click the changes are put back and carried.
 static void Compare(const Snap& s, int kind, bool click)
 {
@@ -175,6 +224,7 @@ static void Compare(const Snap& s, int kind, bool click)
     if (!Copy(cur.data(), (const void*)begin, bytes)) return;
     const BYTE* old = g_bytes.data() + s.at[kind];
     if (memcmp(cur.data(), old, bytes) == 0) return;
+    if (click && kind == KIND_VEHICLE) CaptureName(s, old, cur.data());
     std::vector<bool>& noise = g_noise[kind];
     if (noise.empty()) noise.assign(kRecordBytes[kind] / 4, false);
 
@@ -186,12 +236,13 @@ static void Compare(const Snap& s, int kind, bool click)
     for (size_t q = 0; q + 8 <= bytes; q += 8) {
         U64 a = *(const U64*)(old + q), b = *(const U64*)(cur.data() + q);
         if (a == b) continue;
-        unsigned inRecord = (unsigned)(q % kRecordBytes[kind]);
-        bool heap = (PointerLike(a) || PointerLike(b)) && !TextWord(kind, inRecord);
+        bool heap = PointerLike(a) || PointerLike(b);
         for (unsigned h = 0; h < 8; h += 4) {
             unsigned wa = *(const unsigned*)(old + q + h), wb = *(const unsigned*)(cur.data() + q + h);
             if (wa == wb) continue;
             unsigned offset = (unsigned)(q + h);
+            unsigned mask = SwitchMask(kind, offset);
+            if ((wa & mask) == (wb & mask)) continue;
             unsigned word = (offset % kRecordBytes[kind]) / 4;
             if (ListWord(kind, offset % kRecordBytes[kind])) continue;
             if (!click) {
@@ -206,7 +257,8 @@ static void Compare(const Snap& s, int kind, bool click)
                 continue;
             }
             if (noise[word]) continue;
-            if (heap) {
+            // An edge word shares its aligned pair with text, never a pointer.
+            if (heap && mask == ~0u) {
                 if (g_heapLogged < 20) {
                     ++g_heapLogged;
                     Logf("republicmp  SWITCH: a click changed %s +0x%X to a heap address - not carried", kKindText[kind],
@@ -215,15 +267,16 @@ static void Compare(const Snap& s, int kind, bool click)
                 continue;
             }
             if (!haveRef) {
-                haveRef = GuardedRef(s.vehicle, m.vehicle);
+                haveRef = GuardedRef(s, m.vehicle);
                 if (!haveRef) {
                     Logf("republicmp  SWITCH: a click changed a vehicle that is not in the world's list - not carried");
                     return;
                 }
             }
             // Put back at once: the clicking PC's simulation never sees it before the command.
-            *(unsigned*)(begin + offset) = wa;
-            m.words[m.count++] = { offset, wa, wb };
+            unsigned* p = (unsigned*)(begin + offset);
+            *p = (*p & ~mask) | (wa & mask);
+            m.words[m.count++] = { offset, wa & mask, wb & mask };
             if (m.count == MAX_WORDS) {
                 Submit(m);
                 m.count = 0;
@@ -258,6 +311,7 @@ bool VehicleSwitches_ApplyCommand(const void* data, size_t size)
     if (size != sizeof(SwitchMsg)) return false;
     SwitchMsg m;
     memcpy(&m, data, sizeof(m));
+    if (m.kind == KIND_NAME) return ApplyName(m);
     if (m.kind >= KIND_COUNT || !m.count || m.count > MAX_WORDS) return false;
     const char* why = nullptr;
     unsigned differing = 0;
@@ -270,11 +324,13 @@ bool VehicleSwitches_ApplyCommand(const void* data, size_t size)
         else if (!begin || (m.kind != KIND_VEHICLE && records != m.records)) why = "its records differ here";
         else {
             for (unsigned i = 0; i < m.count && !why; i++)
-                if (m.words[i].offset % 4 || m.words[i].offset + 4 > (U64)records * kRecordBytes[m.kind]) why = "a word is outside";
+                if (m.words[i].offset % 4 || !SwitchMask(m.kind, m.words[i].offset) ||
+                    (U64)m.words[i].offset + 4 > (U64)records * kRecordBytes[m.kind]) why = "a word is outside";
             for (unsigned i = 0; i < m.count && !why; i++) {
                 unsigned* p = (unsigned*)(begin + m.words[i].offset);
-                if (*p != m.words[i].old && *p != m.words[i].now) differing++;
-                *p = m.words[i].now;
+                unsigned mask = SwitchMask(m.kind, m.words[i].offset);
+                if ((*p & mask) != m.words[i].old && (*p & mask) != m.words[i].now) differing++;
+                *p = (*p & ~mask) | (m.words[i].now & mask);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
