@@ -207,9 +207,9 @@ bool Networks_EdgeIdentity(__int64 manager, __int64 seg, int* index, unsigned* c
 // connection cycles segment+0x1bc (0 = both ways, 1 / 2 = one way, relative
 // to the segment's node 0 / node 1) and refreshes the buildings at both ends
 // (FUN_140191950). A changed direction becomes a command (see
-// Networks_LockstepDirectionsDetect); every PC finds its segment like an
-// upgrade piece, writes the direction (mirrored if its segment runs the other
-// way) and runs the same refresh.
+// Networks_LockstepDirectionsDetect). The clicking PC restores that exact
+// connection before ordering an edit. Each PC requires a unique match, mirrors
+// the direction for a reversed segment and runs the same refresh.
 struct NetDirectionMsg {
     int category;
     NetPiece piece; // segStart / segEnd / segPointCount only
