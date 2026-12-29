@@ -2,6 +2,7 @@
 // RepublicMP by E3418 and Sohn (juniorsohn); all authors in README.md.
 // See networks.h for the overall design.
 #include "networks.h"
+#include "../game/world.h"
 #include "../lockstep/commands.h"
 #include "local_builds.h" // g_origRoadCommit
 #include "view_list_scope.h"
@@ -275,40 +276,39 @@ void Networks_ClearHover()
     }
 }
 
-// Local building at `pos` (0.5m in x/z, 1m in y), or 0.
-static __int64 FindLocalBuildingAt(const float pos[3])
+// Resolve both ends before starting the drag. Another player's earlier
+// command may have removed a building or put a replacement at the same spot.
+static bool ResolveBuildingPort(const NetBuildingPort& port, __int64& result)
 {
+    result = 0;
+    if (!port.valid) return true;
+    __int64 found = 0;
+    const float* pos = port.bldPos;
     __try {
         __int64* it = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_BEGIN_RVA);
         __int64* end = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_END_RVA);
         for (; it && it < end; ++it) {
             __int64 b = *it;
-            if (!b) continue;
+            if (!b || *(unsigned*)b != port.buildingId) continue;
             const float* p = (const float*)(b + BUILDING_POS_OFFSET);
-            if (fabsf(p[0] - pos[0]) < 0.5f && fabsf(p[2] - pos[2]) < 0.5f && fabsf(p[1] - pos[1]) < 1.0f)
-                return b;
+            if (!(fabsf(p[0] - pos[0]) < 0.5f && fabsf(p[2] - pos[2]) < 0.5f && fabsf(p[1] - pos[1]) < 1.0f)) continue;
+            __int64 type = *(__int64*)(b + GAME_BUILDING_TYPE_OFFSET);
+            if ((type ? *(int*)(type + GAME_TYPE_CATEGORY_OFFSET) : -1) != port.category) continue;
+            if (found && found != b) return false;
+            found = b;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    return 0;
+    result = found;
+    return found != 0;
 }
 
-// Sets the hovered-port globals to the local copy of `port`'s building, or
-// clears them when the end is not on a building.
-static void SetHoveredPort(const NetBuildingPort& port, const char* which)
+// The enclosing replay handles a failed write and cancels the drag.
+static void SetHoveredPort(__int64 building, int portIndex)
 {
-    __int64 bld = 0;
-    if (port.valid) {
-        bld = FindLocalBuildingAt(port.bldPos);
-        Logf("republicmp  NETWORKS:   %s port: building at (%.2f,%.2f,%.2f) port=%d -> %s",
-             which, port.bldPos[0], port.bldPos[1], port.bldPos[2], port.portIndex,
-             bld ? "found" : "NOT FOUND (end left unconnected)");
-    }
-    __try {
-        *(long long*)((uintptr_t)g_exe + HOVER_PORT_BUILDING_RVA) = bld;
-        if (bld) *(int*)((uintptr_t)g_exe + HOVER_PORT_INDEX_RVA) = port.portIndex;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    *(long long*)((uintptr_t)g_exe + HOVER_PORT_BUILDING_RVA) = building;
+    *(int*)((uintptr_t)g_exe + HOVER_PORT_INDEX_RVA) = building ? portIndex : 0;
 }
 
 static void ClearHoveredPort()
@@ -618,6 +618,11 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
         Logf("republicmp  NETWORKS: %s manager is null", info->name);
         return false;
     }
+    __int64 startBuilding, endBuilding;
+    if (!ResolveBuildingPort(seg.startPort, startBuilding) || !ResolveBuildingPort(seg.endPort, endBuilding)) {
+        Logf("republicmp  NETWORKS: %s port building missing or ambiguous, skipping segment", info->name);
+        return false;
+    }
     if (ToolWrapperGuardBusy(thisPtr)) {
         Logf("republicmp  NETWORKS: tool wrapper guard set, not applying");
         return false;
@@ -665,7 +670,7 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
             // attaches to the node already at this position. A footpath takes
             // its start's road link from the hover globals there.
             if (seg.category == NET_CATEGORY_PEDESTRIAN) SetRoadHover(seg.startLink, "start");
-            SetHoveredPort(seg.startPort, "start");
+            SetHoveredPort(startBuilding, seg.startPort.portIndex);
             *(float*)(thisPtr + CURSOR_X_OFFSET) = seg.startNode[0];
             *(float*)(thisPtr + CURSOR_Y_OFFSET) = seg.startNode[1];
             *(float*)(thisPtr + CURSOR_Z_OFFSET) = seg.startNode[2];
@@ -690,7 +695,7 @@ static bool ApplySegmentImplInner(const NetSegment& seg, bool* outEngineAccepted
             // One drag tick with the sender's route as param_8: the engine
             // copies it into its route buffer instead of routing itself, and
             // matches the end node against existing nodes within +-1m.
-            SetHoveredPort(seg.endPort, "end");
+            SetHoveredPort(endBuilding, seg.endPort.portIndex);
             if (seg.category == NET_CATEGORY_PEDESTRIAN) {
                 HoverGlobals_Clear();
                 SetRoadHover(seg.endLink, "end");

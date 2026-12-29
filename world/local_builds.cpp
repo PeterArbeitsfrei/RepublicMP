@@ -2,6 +2,7 @@
 // See local_builds.h.
 #include "local_builds.h"
 #include "../game/present_hook.h"
+#include "../game/world.h"
 #include "buildings.h"
 #include "networks.h"
 #include "view_list_scope.h"
@@ -228,6 +229,9 @@ static void ReadBuildingPort(__int64 building, int portIndex, NetBuildingPort* o
     out->valid = building ? 1 : 0;
     if (!building) return;
     out->portIndex = portIndex;
+    out->buildingId = *(unsigned*)building;
+    __int64 type = *(__int64*)(building + GAME_BUILDING_TYPE_OFFSET);
+    out->category = type ? *(int*)(type + GAME_TYPE_CATEGORY_OFFSET) : -1;
     for (int k = 0; k < 3; k++) out->bldPos[k] = *(float*)(building + OBJ_POS_OFFSET + k * 4);
 }
 
