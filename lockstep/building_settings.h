@@ -13,7 +13,8 @@
 //
 // Storage settings ("limit amount", "store this item") are per storage slot:
 // slot+0x18 is a vector of 16-byte entries {Resource*, float share,
-// float enabled}; a changed slot travels whole.
+// float enabled}. Only changed runs of entries travel: two players can
+// change different resources in the same slot without overwriting each other.
 //
 // Not carried on purpose: the personal "notify me" checkboxes.
 #pragma once
@@ -22,7 +23,7 @@
 
 #define SETTINGS_SCAN_INTERVAL_MS 250 // the field diff's scan
 #define SETTINGS_CLICK_WINDOW_MS 1500
-#define SETTINGS_MAX_SLOT_ENTRIES 32
+#define SETTINGS_MAX_SLOT_ENTRIES 32 // per command, not per storage slot
 
 // The command (LS_CMD_SETTING).
 struct BuildingSettingMsg {
@@ -30,8 +31,10 @@ struct BuildingSettingMsg {
     int category;   // building type category (type+0x360)
     float pos[3];   // building position (+0x350)
     unsigned long long value;   // raw field bytes (fields up to 8 bytes)
+                                // SLOT: total entries in high 32 bits, first index in low 32
+                                // (zero for an old whole-slot command)
     int slot;       // SETTINGS_FIELD_SLOT: storage slot index
-    int count;      // SETTINGS_FIELD_SLOT: entries
+    int count;      // SETTINGS_FIELD_SLOT: entries in data
     float data[SETTINGS_MAX_SLOT_ENTRIES * 2]; // share, enabled per entry
 };
 #define SETTINGS_FIELD_SLOT 1000

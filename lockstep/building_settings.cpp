@@ -19,7 +19,8 @@
 #define STORAGE_SLOT_SIZE 0xE0
 #define SLOT_SETTINGS_OFFSET 0x18     // vector of {Resource*, float share, float enabled}
 #define SLOT_ENTRY_SIZE 0x10
-#define MAX_SLOTS 16
+#define MAX_SLOTS 64          // as in building_switches
+#define MAX_SLOT_ENTRIES 4096 // sanity bound on the vector, as in state_hash
 
 #define PIPELINE_TO_EXPORT_RVA 0x1B7AF0 // FUN_1401b7af0(world, bld): empties the export slots
 #define PIPELINE_TO_IMPORT_RVA 0x1B7C00 // FUN_1401b7c00(world, bld): fills the chosen resource
@@ -120,39 +121,45 @@ static bool ReadField(BYTE* b, const WatchedField& f, unsigned long long* out)
     }
 }
 
-// Storage slot settings of one slot: count and (share, enabled) pairs.
-static int ReadSlot(BYTE* b, int slot, float* data)
-{
-    __try {
-        BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
-        BYTE* slotsEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
-        if (!slots || (slotsEnd - slots) / STORAGE_SLOT_SIZE <= slot) return -1;
-        BYTE* s = slots + slot * STORAGE_SLOT_SIZE;
-        BYTE* e = *(BYTE**)(s + SLOT_SETTINGS_OFFSET);
-        BYTE* ee = *(BYTE**)(s + SLOT_SETTINGS_OFFSET + 8);
-        if (!e || ee < e) return 0;
-        int n = (int)((ee - e) / SLOT_ENTRY_SIZE);
-        if (n > SETTINGS_MAX_SLOT_ENTRIES) n = SETTINGS_MAX_SLOT_ENTRIES;
-        for (int i = 0; i < n; i++) {
-            data[i * 2] = *(float*)(e + i * SLOT_ENTRY_SIZE + 8);
-            data[i * 2 + 1] = *(float*)(e + i * SLOT_ENTRY_SIZE + 0xC);
-        }
-        return n;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
-}
-
 static int SlotCount(BYTE* b)
 {
     __try {
         BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
         BYTE* slotsEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
-        if (!slots || slotsEnd < slots) return 0;
-        int n = (int)((slotsEnd - slots) / STORAGE_SLOT_SIZE);
-        return n > MAX_SLOTS ? MAX_SLOTS : n;
+        if (!slots || slotsEnd < slots || (slotsEnd - slots) % STORAGE_SLOT_SIZE) return 0;
+        size_t n = (slotsEnd - slots) / STORAGE_SLOT_SIZE;
+        return n > MAX_SLOTS ? 0 : (int)n;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
+    }
+}
+
+// Under the caller's guard. Never turn a longer vector into a shorter one:
+// the same full length must be seen at capture, rollback and application.
+static int SlotEntries(BYTE* b, int slot, BYTE** entries)
+{
+    if (slot < 0 || slot >= SlotCount(b)) return -1;
+    BYTE* s = *(BYTE**)(b + BLD_STORAGE_OFFSET) + slot * STORAGE_SLOT_SIZE;
+    BYTE* e = *(BYTE**)(s + SLOT_SETTINGS_OFFSET);
+    BYTE* end = *(BYTE**)(s + SLOT_SETTINGS_OFFSET + 8);
+    if (!e && !end) return 0;
+    if (!e || end < e || (end - e) % SLOT_ENTRY_SIZE) return -1;
+    size_t n = (end - e) / SLOT_ENTRY_SIZE;
+    *entries = e;
+    return n > MAX_SLOT_ENTRIES ? -1 : (int)n;
+}
+
+// Storage slot settings of one slot: count and (share, enabled) pairs.
+static int ReadSlot(BYTE* b, int slot, float* data)
+{
+    __try {
+        BYTE* e = nullptr;
+        int n = SlotEntries(b, slot, &e);
+        for (int i = 0; i < n; i++)
+            memcpy(data + i * 2, e + i * SLOT_ENTRY_SIZE + 8, 2 * sizeof(float));
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
     }
 }
 
@@ -239,20 +246,15 @@ static bool WriteField(BYTE* b, const WatchedField& f, unsigned long long value)
     }
 }
 
-static bool WriteSlot(BYTE* b, int slot, const float* data, int n)
+static bool WriteSlot(BYTE* b, int slot, unsigned total, unsigned first, const float* data, int n)
 {
+    if (!total || total > MAX_SLOT_ENTRIES || first >= total || n <= 0 ||
+        n > SETTINGS_MAX_SLOT_ENTRIES || (unsigned)n > total - first) return false;
     __try {
-        BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
-        BYTE* slotsEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
-        if (!slots || (slotsEnd - slots) / STORAGE_SLOT_SIZE <= slot) return false;
-        BYTE* s = slots + slot * STORAGE_SLOT_SIZE;
-        BYTE* e = *(BYTE**)(s + SLOT_SETTINGS_OFFSET);
-        BYTE* ee = *(BYTE**)(s + SLOT_SETTINGS_OFFSET + 8);
-        if (!e || (int)((ee - e) / SLOT_ENTRY_SIZE) != n) return false; // other resource list - skip
-        for (int i = 0; i < n; i++) {
-            *(float*)(e + i * SLOT_ENTRY_SIZE + 8) = data[i * 2];
-            *(float*)(e + i * SLOT_ENTRY_SIZE + 0xC) = data[i * 2 + 1];
-        }
+        BYTE* e = nullptr;
+        if (SlotEntries(b, slot, &e) != (int)total) return false;
+        for (int i = 0; i < n; i++)
+            memcpy(e + (first + i) * SLOT_ENTRY_SIZE + 8, data + i * 2, 2 * sizeof(float));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -302,11 +304,12 @@ struct LsBuilding {
     unsigned short pay;         // +608/+609
     unsigned char stopped;      // +879
     int slots;
-    int slotCount[MAX_SLOTS];
+    short slotCount[MAX_SLOTS]; // -1 or the full vector length, up to MAX_SLOT_ENTRIES
     size_t slotAt;              // first float of slot 0 in g_lsSlotData
 };
 static std::vector<LsBuilding> g_lsBuildings;
 static std::vector<float> g_lsSlotData;
+static float g_slotScratch[MAX_SLOT_ENTRIES * 2]; // one slot at a time, main thread
 static std::vector<BYTE*> g_lsList;
 
 static bool ReadConstruction(BYTE* b, unsigned short* pay, unsigned char* stopped)
@@ -332,10 +335,9 @@ static void ReadLsBuilding(BYTE* b, LsBuilding& s)
     s.slots = SlotCount(b);
     s.slotAt = g_lsSlotData.size();
     for (int i = 0; i < s.slots; i++) {
-        float data[SETTINGS_MAX_SLOT_ENTRIES * 2];
-        int n = ReadSlot(b, i, data);
-        s.slotCount[i] = n < 0 ? -1 : n;
-        if (n > 0) g_lsSlotData.insert(g_lsSlotData.end(), data, data + n * 2);
+        int n = ReadSlot(b, i, g_slotScratch);
+        s.slotCount[i] = (short)n;
+        if (n > 0) g_lsSlotData.insert(g_lsSlotData.end(), g_slotScratch, g_slotScratch + n * 2);
     }
 }
 
@@ -403,6 +405,27 @@ static void RawWrite(BYTE* p, const void* v, int size)
     }
 }
 
+// A window can edit several resources at once. Keep adjacent changes in
+// one command where possible, but never carry an unchanged row between them.
+static void CaptureSlot(const LsBuilding& old, int slot, const float* before, const float* data, int n)
+{
+    auto changed = [&](int row) {
+        return memcmp(before + 2 * row, data + 2 * row, 2 * sizeof(float)) != 0;
+    };
+    for (int row = 0; row < n;) {
+        if (!changed(row)) { ++row; continue; }
+        int first = row++;
+        while (row < n && row - first < SETTINGS_MAX_SLOT_ENTRIES && changed(row)) ++row;
+        int count = row - first;
+        if (!WriteSlot(old.b, slot, n, first, before + 2 * first, count)) {
+            Logf("republicmp  SETTINGS: storage slot %d at row %d could not be restored - not carried", slot, first);
+            continue;
+        }
+        unsigned long long range = ((unsigned long long)n << 32) | (unsigned)first;
+        SubmitSetting(old, SETTINGS_FIELD_SLOT, range, slot, data + 2 * first, count);
+    }
+}
+
 // The buildings listed now, sorted: a baseline entry whose building is gone
 // (demolished since) is not read - its memory may be freed or reused.
 static std::vector<BYTE*> g_lsLive;
@@ -443,17 +466,15 @@ void BuildingSettings_LockstepDetect()
         for (int i = 0; i < old.slots; i++) {
             int n = old.slotCount[i];
             if (n < 0) continue;
-            float data[SETTINGS_MAX_SLOT_ENTRIES * 2];
-            int now = ReadSlot(b, i, data);
-            const float* before = g_lsSlotData.data() + at;
-            at += n > 0 ? n * 2 : 0;
-            if (now != n || n == 0 || memcmp(data, before, n * 2 * sizeof(float)) == 0) {
-                if (now != n && now >= 0)
-                    Logf("republicmp  SETTINGS: storage slot %d changed its resource list locally - not carried", i);
-                continue;
+            int now = ReadSlot(b, i, g_slotScratch);
+            if (now != n) {
+                Logf("republicmp  SETTINGS: storage slot %d changed its resource list or cannot be read - not carried", i);
+            } else if (n > 0) {
+                const float* before = g_lsSlotData.data() + at;
+                if (memcmp(g_slotScratch, before, n * 2 * sizeof(float)) != 0)
+                    CaptureSlot(old, i, before, g_slotScratch, n);
             }
-            SubmitSetting(old, SETTINGS_FIELD_SLOT, 0, i, data, n);
-            WriteSlot(b, i, before, n);
+            at += n * 2;
         }
     }
 }
@@ -477,7 +498,7 @@ static bool ApplyConstruction(BYTE* b, int field, unsigned long long value)
     }
 }
 
-// Writes one setting; false if its building is not there.
+// Writes one setting; false if the target is missing or the write failed.
 static bool Apply(const BuildingSettingMsg& w);
 
 bool BuildingSettings_ApplyCommand(const BuildingSettingMsg& w)
@@ -503,17 +524,18 @@ static bool Apply(const BuildingSettingMsg& w)
     BYTE* b = FindBuilding(w.pos, w.category);
     if (!b) return false;
     if (w.field == SETTINGS_FIELD_SLOT) {
-        if (w.slot < 0 || w.slot >= MAX_SLOTS || w.count < 0 || w.count > SETTINGS_MAX_SLOT_ENTRIES) return true;
-        bool ok = WriteSlot(b, w.slot, w.data, w.count);
-        Logf("republicmp  SETTINGS: storage slot %d of category 0x%X at (%.1f,%.1f) %s", w.slot, w.category,
-             w.pos[0], w.pos[2], ok ? "applied" : "NOT applied (different resource list)");
-        return true;
+        unsigned total = w.value ? (unsigned)(w.value >> 32) : (unsigned)w.count;
+        unsigned first = (unsigned)w.value;
+        bool ok = WriteSlot(b, w.slot, total, first, w.data, w.count);
+        Logf("republicmp  SETTINGS: storage slot %d, row %u, count %d of %u, category 0x%X at (%.1f,%.1f) %s",
+             w.slot, first, w.count, total, w.category, w.pos[0], w.pos[2], ok ? "applied" : "NOT applied");
+        return ok;
     }
-    if (w.field < 0 || w.field >= kFieldCount || !FieldApplies(kFields[w.field], w.category)) return true;
+    if (w.field < 0 || w.field >= kFieldCount || !FieldApplies(kFields[w.field], w.category)) return false;
     bool ok = WriteField(b, kFields[w.field], w.value);
     Logf("republicmp  SETTINGS: [%s] = 0x%llx at (%.1f,%.1f) %s", kFields[w.field].name, w.value, w.pos[0],
          w.pos[2], ok ? "applied" : "FAILED");
-    return true;
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
