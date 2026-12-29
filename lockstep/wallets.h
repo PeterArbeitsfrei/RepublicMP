@@ -10,8 +10,8 @@
 //   while a command is made     the republic of the player who made it
 //   while a tick updates a building, a vehicle or a loan
 //                               the republic it belongs to
-//   the rest of a tick          both added up: what is paid or earned there has
-//                               no owner and is split in two
+//   the rest of a tick          both added up, splitting unowned changes in two.
+//                               Unlimited money uses one mirrored balance.
 //
 // A building belongs to the half it stands on, a vehicle to the side of its
 // depot or building (Commands_VehicleSide), a loan to who took it, a tourist's
