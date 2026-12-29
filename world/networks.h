@@ -97,12 +97,14 @@ struct NetPoint {
 // A building connection port at one end of a segment. Pipes, conveyors and
 // power lines can end on a building instead of a node; the engine reads that
 // from the "hovered port" globals DAT_1409e45b0 (building) / DAT_1409e45b8
-// (port index). Buildings are identified by position (obj+0x350); the port
-// index is per building type and therefore identical on both machines.
+// (port index). A queued connection belongs to that building even if a
+// subsequent demolition or placement changes the order of the list.
 struct NetBuildingPort {
     int valid;       // 0 = this end is not on a building port
     int portIndex;
     float bldPos[3];
+    unsigned buildingId; // the ID used by Ref_Building
+    int category;        // port numbers are specific to a building type
 };
 
 // Where a footpath end joins a road (the footpath tool's hover state, see
