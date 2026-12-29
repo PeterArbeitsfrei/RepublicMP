@@ -52,9 +52,9 @@ BYTE* Game::operator+(size_t offset) const
 }
 
 struct Peer {
-    alignas(8) BYTE vehicle[0x6A0], stops[1024][RECORD_BYTES], resources[2][RESOURCE_STRIDE], window[0x600];
+    alignas(8) BYTE vehicle[0x6A0], stops[4097][RECORD_BYTES], resources[2][RESOURCE_STRIDE], window[0x600];
     unsigned first = 11, last = 12;
-    U64 stations[1024], buildings[2];
+    U64 stations[4097], buildings[2];
     U64 vehicleRef, windowRef, pair[2];
 
     void Show(unsigned count)
@@ -131,5 +131,8 @@ int main()
     Edit(256);
     Edit(257);
     Edit(1024);
+    Edit(1025);
+    Edit(4096); // copy tool's source limit
+    Edit(4097); // the target can also keep its loop's last stop
     return failures != 0;
 }

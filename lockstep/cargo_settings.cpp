@@ -36,7 +36,9 @@
 #define MAX_OBJECTS 8            // per kind
 #define MAX_WINDOWS 4096
 #define MAX_LIST 1000000
-#define MAX_STOPS 1024           // match the line editor's record limit (line_accept.cpp)
+// CopyStops (link_tools.cpp) accepts 4096 source stops and may append
+// the target's own loop terminus. Watch both halves of that last record.
+#define MAX_STOPS (4096 + 1)
 #define MAX_LINKS 256
 #define MAX_ELEMENTS 4096
 #define DESTROY_RVA 0x1513F0
