@@ -179,8 +179,8 @@ struct NetUpgradeMsg {
 // the upgrade does). Short pieces, which the cursor pick skips, are armed
 // through the node of the piece, as the tool does.
 // The piece's segment also travels by identity - its place in the manager's
-// segment list +0x2b0 and a check of its nodes and point count, the lists
-// being equal on every PC in lockstep (by SoylentGreed: the bulldozer's
+// segment list +0x2b0 for the log, and a check of its nodes and point count.
+// The check must resolve uniquely (by SoylentGreed: the bulldozer's
 // commands replay "only when the same edge and range are selected"). A PC
 // whose cursor pick finds another piece or none, as with a planned (white)
 // piece under the cursor, arms that segment directly.

@@ -13,7 +13,7 @@
 // That call goes through a relay here: on the clicking PC it becomes a
 // command (the network's place in the world's table, the edge's place in its
 // committed edges +2b0 and its two nodes' positions); every PC makes the same
-// call on that edge at the boundary.
+// call on the unique edge with those ends at the boundary.
 #pragma once
 
 #include "host.h"
@@ -23,7 +23,7 @@ struct CancelMsg {
     unsigned magic;
     unsigned table, networks; // the network's place in the world's table, the table's size
     unsigned edge, edges;     // the edge's place in the network's +2b0, the list's size
-    float ends[2][3];         // its nodes' positions (bits compared)
+    float ends[2][3];         // its nodes' positions (either order)
 };
 #pragma pack(pop)
 
