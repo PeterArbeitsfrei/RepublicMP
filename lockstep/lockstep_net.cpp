@@ -4,6 +4,7 @@
 #include "lockstep_net.h"
 #include "commands.h"
 #include "presence.h"
+#include "purchase.h"
 #include "../ui/chat.h"
 #include "../determinism/determinism.h"
 #include "../determinism/citizen_trace.h"
@@ -11,6 +12,7 @@
 #include "../core/guard.h"
 #include "../session/workshop.h"
 #include "../session/save_sync.h"
+#include <algorithm>
 #include <deque>
 #include <vector>
 #include <string.h>
@@ -46,7 +48,7 @@ enum LockstepMsgType {
     LS_BYE = 10,  // either way: leaving
     LS_PING = 11,  // either way: still here (LsPing; a request is answered with the same time)
     LS_DESYNC = 12, // host -> player: the first state difference (text)
-    LS_HELLO = 13,  // player -> host, first: LsHello
+    LS_HELLO = 13,  // player -> host, first: LsHello + one unsigned purchase check per vehicle type
     LS_PLAYERS = 14, // host -> player: LsPlayers (once a second)
     LS_MARK = 15,    // either way: LsMark, a cursor or ping (lockstep/presence; the host passes it on)
     LS_CHAT = 16,    // either way: LsChat, a line of the chat (ui/chat; the host passes it on)
@@ -96,6 +98,10 @@ struct Peer {
 };
 
 static Peer g_peers[LOCKSTEP_MAX_PEERS];
+// Session thread publishes the sorted checks before commands become ready.
+// Keep the lists separate so a departed player no longer vetoes purchases.
+static SRWLOCK g_catalogLock = SRWLOCK_INIT;
+static std::vector<unsigned> g_hostTypes, g_playerTypes[LOCKSTEP_MAX_PEERS];
 static volatile LONG g_commandsReady = 0;
 static int g_peerSlots = 0; // slots used this session
 static bool g_isHost = false;
@@ -595,6 +601,42 @@ static void StartPeer(NetLink s, const char* nick, const char* ip)
     g_peerSlots++;
 }
 
+static bool SendHello(NetLink s, const LsHello& hello, const std::vector<unsigned>& types)
+{
+    if (types.size() != hello.content.vehicles || types.size() > kPurchaseTypeLimit) return false;
+    unsigned bytes = (unsigned)types.size() * sizeof(unsigned);
+    LsHeader header = { LS_HELLO, (unsigned)sizeof(hello) + bytes };
+    return NetworkSendExact(s, &header, sizeof(header)) && NetworkSendExact(s, &hello, sizeof(hello)) &&
+           (!bytes || NetworkSendExact(s, types.data(), bytes));
+}
+
+static bool ReadHello(NetLink s, LsHello& hello, std::vector<unsigned>& types)
+{
+    LsHeader h = {};
+    if (!NetworkRecvExact(s, &h, sizeof(h)) || h.type != LS_HELLO || h.size < sizeof(hello) ||
+        !NetworkRecvExact(s, &hello, sizeof(hello)) || memcmp(hello.magic, kHelloMagic, sizeof(kHelloMagic)) != 0)
+        return false;
+    unsigned count = hello.content.vehicles;
+    if (count > kPurchaseTypeLimit || h.size - sizeof(hello) != count * sizeof(unsigned)) return false;
+    types.resize(count);
+    if (count && !NetworkRecvExact(s, types.data(), count * sizeof(unsigned))) return false;
+    std::sort(types.begin(), types.end());
+    return true;
+}
+
+bool LockstepNet_PurchaseAllowed(const void* data, size_t size)
+{
+    unsigned check = 0;
+    if (!Purchase_ReadTypeCheck(data, size, check)) return false;
+    AcquireSRWLockShared(&g_catalogLock);
+    bool found = std::binary_search(g_hostTypes.begin(), g_hostTypes.end(), check);
+    for (int i = 0; found && i < LOCKSTEP_MAX_PEERS; ++i)
+        if (g_peers[i].connected)
+            found = std::binary_search(g_playerTypes[i].begin(), g_playerTypes[i].end(), check);
+    ReleaseSRWLockShared(&g_catalogLock);
+    return found;
+}
+
 int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel, int (*stillExpected)(void* ctx), void* ctx)
 {
     Locks();
@@ -603,6 +645,16 @@ int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel,
     ResetState();
     g_lastRefusal[0] = 0;
     g_isHost = true;
+    WorkshopContent mine = Workshop_Content();
+    std::vector<unsigned> hostTypes;
+    if (!Purchase_CollectTypeChecks(hostTypes) || hostTypes.size() != mine.vehicles) {
+        Logf("republicmp  LOCKSTEP: could not read the host's vehicle types");
+        return 0;
+    }
+    std::sort(hostTypes.begin(), hostTypes.end());
+    AcquireSRWLockExclusive(&g_catalogLock);
+    g_hostTypes.swap(hostTypes);
+    ReleaseSRWLockExclusive(&g_catalogLock);
     if (expected > LOCKSTEP_MAX_PEERS) expected = LOCKSTEP_MAX_PEERS;
     NetLink listener = NetworkListen(LOCKSTEP_PORT, LOCKSTEP_MAX_PEERS);
     if (listener == NET_NO_LINK) return 0;
@@ -619,10 +671,9 @@ int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel,
         NetLink s = NetworkAcceptReady(listener, 200, LS_HELLO_TIMEOUT_MS);
         if (s == NET_NO_LINK) continue;
         // A player opens with its name; anything else is not one of ours.
-        LsHeader h = {};
         LsHello hello = {};
-        if (!NetworkRecvExact(s, &h, sizeof(h)) || h.type != LS_HELLO || h.size != sizeof(hello) ||
-            !NetworkRecvExact(s, &hello, sizeof(hello)) || memcmp(hello.magic, kHelloMagic, sizeof(kHelloMagic)) != 0) {
+        std::vector<unsigned> types;
+        if (!ReadHello(s, hello, types)) {
             Logf("republicmp  LOCKSTEP: a connection without a player's hello - closed");
             NetworkClose(s);
             continue;
@@ -636,7 +687,6 @@ int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel,
         // The vehicle types refuse (commands name them by number); the build
         // menu only warns until it is known to match on PCs that agree.
         char differs[256] = "";
-        WorkshopContent mine = Workshop_Content();
         bool vehiclesDiffer = mine.vehicles != hello.content.vehicles || mine.vehicleHash != hello.content.vehicleHash;
         if (memcmp(&mine, &hello.content, sizeof(mine)) != 0)
             _snprintf_s(differs, sizeof(differs), _TRUNCATE,
@@ -657,6 +707,9 @@ int LockstepNet_HostAccept(int expected, DWORD timeoutMs, volatile bool* cancel,
                 continue;
             }
         }
+        AcquireSRWLockExclusive(&g_catalogLock);
+        g_playerTypes[g_peerSlots].swap(types);
+        ReleaseSRWLockExclusive(&g_catalogLock);
         StartPeer(s, hello.nick, ip);
         if (differs[0]) Send(g_peers[g_peerSlots - 1], LS_DESYNC, differs, strlen(differs)); // playing anyway: said on its page
         Logf("republicmp  LOCKSTEP: %s (%s) connected - %d of %d", hello.nick, ip, g_peerSlots, expected);
@@ -690,15 +743,13 @@ bool LockstepNet_Join(const char* hostIp, DWORD timeoutMs, volatile bool* cancel
         if (s != NET_NO_LINK) {
             ResetState();
             g_isHost = false;
-            struct {
-                LsHeader h;
-                LsHello hello;
-            } first = {};
-            first.h = { LS_HELLO, sizeof(LsHello) };
-            memcpy(first.hello.magic, kHelloMagic, sizeof(kHelloMagic));
-            strncpy_s(first.hello.nick, Profile_GetNick(), _TRUNCATE);
-            first.hello.content = Workshop_Content();
-            if (!NetworkSendExact(s, &first, sizeof(first))) {
+            LsHello hello = {};
+            memcpy(hello.magic, kHelloMagic, sizeof(kHelloMagic));
+            strncpy_s(hello.nick, Profile_GetNick(), _TRUNCATE);
+            hello.content = Workshop_Content();
+            std::vector<unsigned> types;
+            if (!Purchase_CollectTypeChecks(types) || !SendHello(s, hello, types)) {
+                Logf("republicmp  LOCKSTEP: could not send the vehicle types");
                 NetworkClose(s);
                 return false;
             }

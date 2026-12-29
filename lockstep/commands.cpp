@@ -852,6 +852,11 @@ void Commands_Boundary(unsigned long long completed)
     due.swap(g_outbox);
     Unlock();
     for (Command& c : due) {
+        if (g_session == COMMANDS_HOST && c.kind == LS_CMD_PURCHASE &&
+            !LockstepNet_PurchaseAllowed(c.data.data(), c.data.size())) {
+            Logf("republicmp  PURCHASE: player %d refused before ordering - vehicle type not shared by all PCs", c.player);
+            continue;
+        }
         c.afterTick = completed;
         c.seq = ++g_seq;
         Apply(c);

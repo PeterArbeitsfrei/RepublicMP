@@ -8,7 +8,6 @@
 #include "commands.h"
 #include <math.h>
 #include <string.h>
-#include <vector>
 
 void Purchase_Bind(const ModHost* host)
 {
@@ -23,7 +22,6 @@ void Purchase_Bind(const ModHost* host)
 #define VEHICLES_OFFSET 0x12810        // world vehicle vector
 #define TYPES_OFFSET 0x12840           // vehicle types, 0x9f08 each
 #define TYPE_STRIDE 0x9F08
-#define TYPE_MAX 4096
 #define REALISTIC_OFFSET 0x14452
 #define FREE_OFFSET 0x578
 #define RUBLES_OFFSET 0x588
@@ -170,6 +168,26 @@ static unsigned TypeCheck(BYTE* type)
     return h | 1u;
 }
 
+bool Purchase_CollectTypeChecks(std::vector<unsigned>& checks)
+{
+    checks.clear();
+    if (!g_exeBase) return false;
+    __try {
+        BYTE* world = g_exeBase + WORLD_RVA;
+        size_t begin = *(size_t*)(world + TYPES_OFFSET);
+        size_t end = *(size_t*)(world + TYPES_OFFSET + 8);
+        if ((!begin && end) || end < begin || (end - begin) % TYPE_STRIDE) return false;
+        size_t count = (end - begin) / TYPE_STRIDE;
+        if (count > kPurchaseTypeLimit) return false;
+        checks.resize(count);
+        for (size_t i = 0; i < count; ++i) checks[i] = TypeCheck((BYTE*)(begin + i * TYPE_STRIDE));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        checks.clear();
+        return false;
+    }
+}
+
 // The type at the index, or the one with the same name elsewhere in this PC's list.
 static BYTE* TypeFor(BYTE* world, unsigned index, unsigned check)
 {
@@ -234,6 +252,17 @@ struct PurchaseMsg {
     double usedAge, usedAge2;
 };
 #pragma pack(pop)
+
+bool Purchase_ReadTypeCheck(const void* data, size_t size, unsigned& check)
+{
+    check = 0;
+    if (!data || size != sizeof(PurchaseMsg)) return false;
+    PurchaseMsg m;
+    memcpy(&m, data, sizeof(m));
+    if (m.typeIndex >= kPurchaseTypeLimit || !(m.typeCheck & 1u)) return false;
+    check = m.typeCheck;
+    return true;
+}
 
 static bool Finite(double v)
 {

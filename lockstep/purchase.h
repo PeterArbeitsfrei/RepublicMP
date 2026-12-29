@@ -16,8 +16,15 @@
 #pragma once
 
 #include "host.h"
+#include <vector>
 
 void Purchase_Bind(const ModHost* host);
+
+// The type identifiers already used for Buy replay, in local catalogue order.
+// A failed read clears the list so a previous world's types cannot survive.
+inline constexpr unsigned kPurchaseTypeLimit = 65536;
+bool Purchase_CollectTypeChecks(std::vector<unsigned>& checks);
+bool Purchase_ReadTypeCheck(const void* data, size_t size, unsigned& check);
 
 // The relay at 810943 (sim_patches): the press read with the caller's context
 // one frame up. True: the game reads the press as it is.
