@@ -8,7 +8,7 @@
 // gives its vehicles the new stops (497650) and names a private line (499600).
 // In lockstep the copy is read at the 495830 call and sent as a command
 // (stations and stop buildings by identity, signal nodes by network index,
-// resource and vehicle type definitions by table index); the clicking PC's
+// resources by table index, vehicle types by name); the clicking PC's
 // line stays as it was, and every PC rebuilds the copy and makes the block's
 // calls on its own line at the boundary.
 #pragma once

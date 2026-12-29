@@ -67,6 +67,7 @@ struct LsChat { int player; char nick[PROFILE_NICK_BYTES]; char text[CHAT_TEXT_B
 #pragma pack(pop)
 
 #define LS_MAX_PAYLOAD (1u << 20)
+static_assert(kMaxCommandBytes + sizeof(LsCommandHead) == LS_MAX_PAYLOAD);
 #define LS_HASH_KEEP 32
 #define LS_HELLO_TIMEOUT_MS 5000
 static const char kHelloMagic[8] = "RPMPLSH";

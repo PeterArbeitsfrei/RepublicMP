@@ -5,6 +5,7 @@
 #include "line_accept.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "definition_ref.h"
 #include <string.h>
 #include <vector>
 
@@ -134,37 +135,6 @@ struct Reader {
     unsigned count(unsigned max) { unsigned c = u32(); if (c > max) ok = false; return ok ? c : 0; }
 };
 
-// A definition pointer as a table index: resources (world +c2b0) or vehicle types (world +12840).
-static bool PtrRef(U64 p, BYTE& tag, unsigned& index)
-{
-    tag = 0;
-    index = 0;
-    if (!p) return true;
-    const unsigned tables[2] = { RESOURCES, TYPES }, strides[2] = { RESOURCE_STRIDE, TYPE_STRIDE };
-    for (int k = 0; k < 2; k++) {
-        U64 v[2] = {};
-        if (!Read(v, (U64)World() + tables[k], 16) || !v[0] || v[1] < v[0]) continue;
-        if (p >= v[0] && p < v[1] && (p - v[0]) % strides[k] == 0) {
-            tag = (BYTE)(k + 1);
-            index = (unsigned)((p - v[0]) / strides[k]);
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool PtrAt(BYTE tag, unsigned index, U64& p)
-{
-    p = 0;
-    if (tag == 0) return index == 0;
-    if (tag > 2) return false;
-    unsigned table = tag == 1 ? RESOURCES : TYPES, stride = tag == 1 ? RESOURCE_STRIDE : TYPE_STRIDE;
-    U64 v[2] = {};
-    if (!Read(v, (U64)World() + table, 16) || !v[0] || v[1] < v[0] || index >= (v[1] - v[0]) / stride) return false;
-    p = v[0] + (U64)index * stride;
-    return true;
-}
-
 static bool GuardedRef(bool (*fn)(U64, RouteRef&), U64 object, RouteRef& r)
 {
     __try {
@@ -190,6 +160,7 @@ static U64 GuardedAt(U64 (*fn)(const RouteRef&), const RouteRef& r)
 static const char* Encode(U64 line, U64 copy, Writer& w)
 {
     U64 world = (U64)World();
+    DefinitionRefs defs(world);
     RouteRef lineRef = kNoRef;
     if (!GuardedRef(Ref_Line, line, lineRef)) return "the line is not in the lines manager";
     w.u32(MAGIC);
@@ -246,12 +217,9 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
             if (!ReadVec(live + o + HALF_PAIRS, 16, bytes)) return "a stop's cargo list cannot be read";
             w.u32((unsigned)(bytes.size() / 16));
             for (size_t k = 0; k < bytes.size(); k += 16) {
-                BYTE tag;
-                unsigned index;
-                if (!PtrRef(*(U64*)&bytes[k], tag, index)) return "a cargo definition is unknown";
-                w.u8(tag);
-                w.u32(index);
+                if (!defs.Write(w, *(U64*)&bytes[k])) return "a cargo definition is unknown";
                 w.u64(*(U64*)&bytes[k + 8]);
+                if (w.b.size() > kMaxCommandBytes) return "the line exceeds the network packet limit";
             }
             for (unsigned off : kHalfInts) {
                 if (!ReadVec(live + o + off, 4, bytes)) return "a stop's list cannot be read";
@@ -262,14 +230,12 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
                 if (!ReadVec(live + o + off, 8, bytes)) return "a stop's list cannot be read";
                 w.u32((unsigned)(bytes.size() / 8));
                 for (size_t k = 0; k < bytes.size(); k += 8) {
-                    BYTE tag;
-                    unsigned index;
-                    if (!PtrRef(*(U64*)&bytes[k], tag, index)) return "a definition is unknown";
-                    w.u8(tag);
-                    w.u32(index);
+                    if (!defs.Write(w, *(U64*)&bytes[k])) return "a definition is unknown";
+                    if (w.b.size() > kMaxCommandBytes) return "the line exceeds the network packet limit";
                 }
             }
         }
+        if (w.b.size() > kMaxCommandBytes) return "the line exceeds the network packet limit";
         U64 node = *(U64*)(r + RECORD_NODE);
         RouteRef nr = kNoRef;
         if (node && !GuardedRef(Ref_Node, node, nr)) return "a stop's signal node is not in its network";
@@ -283,23 +249,24 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
     if (!ReadVec(copy + LINE_COUNTS, 4, bytes)) return "the counts cannot be read";
     w.u32((unsigned)(bytes.size() / 4));
     w.raw(bytes.data(), bytes.size());
-    return nullptr;
+    return w.b.size() > kMaxCommandBytes ? "the line exceeds the network packet limit" : nullptr;
 }
 
-// The block's loop writes the line's vehicles' +66c on the clicking PC too: kept and put back.
-static U64 g_keptLine = 0;
+// The window's inline loop runs even if we refuse the Accept. Its local
+// vehicle list is not encoded and isn't subject to the command's element cap.
 static std::vector<std::pair<U64, unsigned>> g_keptMeasures;
 
 static void KeepMeasures(U64 line)
 {
     g_keptMeasures.clear();
-    g_keptLine = line;
-    std::vector<BYTE> bytes;
-    if (!ReadVec(line + LINE_VEHICLES, 8, bytes)) return;
-    for (size_t i = 0; i < bytes.size(); i += 8) {
-        U64 v = *(U64*)&bytes[i];
+    U64 list[2] = {};
+    if (!line || !Read(list, line + LINE_VEHICLES, sizeof(list))) return;
+    if (!list[0] || list[1] < list[0] || (list[1] - list[0]) % sizeof(U64)) return;
+    for (U64 at = list[0]; at < list[1]; at += sizeof(U64)) {
+        U64 v = 0;
+        if (!Get(at, v)) break;
         unsigned m = 0;
-        if (Get(v + 0x66C, m)) g_keptMeasures.push_back(std::make_pair(v, m));
+        if (v && Get(v + 0x66C, m)) g_keptMeasures.push_back(std::make_pair(v, m));
     }
 }
 
@@ -308,11 +275,11 @@ void LineAccept_RestoreMeasures()
     for (const auto& k : g_keptMeasures)
         if (ReadablePtr((const void*)(k.first + 0x66C), 4)) *(unsigned*)(k.first + 0x66C) = k.second;
     g_keptMeasures.clear();
-    g_keptLine = 0;
 }
 
 bool LineAccept_Capture(U64 line, U64 copy)
 {
+    KeepMeasures(line);
     if (!Ready()) {
         Logf("republicmp  LINE: accept not shared - a game routine differs; nothing is done");
         return true;
@@ -323,7 +290,6 @@ bool LineAccept_Capture(U64 line, U64 copy)
         Logf("republicmp  LINE: accept not shared - %s; nothing is done", why);
         return true;
     }
-    KeepMeasures(line);
     Commands_Submit(LS_CMD_LINE_ACCEPT, w.b.data(), w.b.size());
     return true;
 }
@@ -362,6 +328,7 @@ static const char* Decode(const BYTE* data, size_t size, StandIn& s, U64& line)
 {
     Reader in = { data, size, 0, true };
     U64 world = (U64)World();
+    DefinitionRefs defs(world);
     if (in.u32() != MAGIC) return "unknown layout";
     RouteRef lineRef = in.ref();
     s.line.assign(LINE_BYTES, 0);
@@ -407,10 +374,8 @@ static const char* Decode(const BYTE* data, size_t size, StandIn& s, U64& line)
             unsigned np = in.count(MAX_ELEMENTS);
             tmp.assign((size_t)np * 16, 0);
             for (unsigned k = 0; k < np && in.ok; k++) {
-                BYTE tag = in.u8();
-                unsigned index = in.u32();
                 U64 p = 0;
-                if (!PtrAt(tag, index, p)) return "a cargo definition is unknown here";
+                if (!defs.Read(in, p)) return "a cargo definition is unknown here";
                 U64 value = in.u64();
                 memcpy(&tmp[k * 16], &p, 8);
                 memcpy(&tmp[k * 16 + 8], &value, 8);
@@ -426,10 +391,8 @@ static const char* Decode(const BYTE* data, size_t size, StandIn& s, U64& line)
                 unsigned n = in.count(MAX_ELEMENTS);
                 tmp.assign((size_t)n * 8, 0);
                 for (unsigned k = 0; k < n && in.ok; k++) {
-                    BYTE tag = in.u8();
-                    unsigned index = in.u32();
                     U64 p = 0;
-                    if (!PtrAt(tag, index, p)) return "a definition is unknown here";
+                    if (!defs.Read(in, p)) return "a definition is unknown here";
                     memcpy(&tmp[k * 8], &p, 8);
                 }
                 SetVec(o + off, Pool(s, tmp), tmp.size());
