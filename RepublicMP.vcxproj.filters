@@ -479,6 +479,9 @@
     <ClInclude Include="lockstep\building_settings.h">
       <Filter>lockstep</Filter>
     </ClInclude>
+    <ClInclude Include="game\uia_lifetime.h">
+      <Filter>game</Filter>
+    </ClInclude>
     <ClInclude Include="game\window_focus.h">
       <Filter>game</Filter>
     </ClInclude>

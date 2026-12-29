@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "imgui_hook.h"
 #include "window_focus.h"
+#include "uia_lifetime.h"
 #include "main_menu_hook.h"
 #include "input_block.h"
 #include "../ui/main_menu.h"
@@ -149,6 +150,8 @@ static void CleanupRenderTarget()
 
 static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == WM_GETOBJECT) return ForwardGetObject(g_originalWndProc, hwnd, wParam, lParam);
+
     // The sync-block screen must keep receiving input even while the overlay is
     // hidden with INSERT.
     bool syncBlocking = SyncBlock_IsActive();
@@ -238,6 +241,7 @@ void ImGuiHook_EnsureInit(IDXGISwapChain* swapChain)
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dContext);
 
+    RetainLoadedUIAutomation(); // a client may have visited during startup
     // Subclass the game window now that its HWND is known.
     g_originalWndProc = (WNDPROC)SetWindowLongPtr(g_hwnd, GWLP_WNDPROC, (LONG_PTR)HookedWndProc);
 

@@ -350,6 +350,7 @@
     <ClInclude Include="determinism\probe_trace.h" />
     <ClInclude Include="determinism\probe_watch.h" />
     <ClInclude Include="lockstep\building_settings.h" />
+    <ClInclude Include="game\uia_lifetime.h" />
     <ClInclude Include="game\window_focus.h" />
     <ClInclude Include="game\save_load.h" />
     <ClInclude Include="game\imgui_hook.h" />
