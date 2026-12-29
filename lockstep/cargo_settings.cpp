@@ -36,7 +36,10 @@
 #define MAX_OBJECTS 8            // per kind
 #define MAX_WINDOWS 4096
 #define MAX_LIST 1000000
-#define MAX_RECORDS 256
+// CopyStops (link_tools.cpp) accepts 4096 source stops and may append
+// the target's own loop terminus. Watch both halves of that last record.
+#define MAX_STOPS (4096 + 1)
+#define MAX_LINKS 256
 #define MAX_ELEMENTS 4096
 #define DESTROY_RVA 0x1513F0
 #define COPY_RVA 0x204EF0
@@ -147,7 +150,7 @@ static unsigned RecordCount(int kind, U64 object)
     U64 each = kind == KIND_STOP ? RECORD_BYTES : 8;
     if ((v[1] - v[0]) % each) return 0;
     U64 n = (v[1] - v[0]) / each;
-    return n <= MAX_RECORDS ? (unsigned)n : 0;
+    return n <= (kind == KIND_STOP ? MAX_STOPS : MAX_LINKS) ? (unsigned)n : 0;
 }
 
 static U64 HalfAt(int kind, U64 object, unsigned record, unsigned half)
@@ -314,7 +317,28 @@ struct Watched {
     int kind;
     U64 object;
     unsigned records;
+    std::vector<unsigned> index;
     std::vector<Half> halves;
+
+    const Half& Before(unsigned k) const { return halves[index[k]]; }
+
+    // Long routes often repeat the same load/unload settings. Keep an index
+    // into the immutable snapshot instead of seven more vectors per repeat.
+    bool Capture()
+    {
+        index.reserve((size_t)records * HALVES);
+        Half h;
+        for (unsigned k = 0; k < records * HALVES; ++k) {
+            if (!ReadHalf(HalfAt(kind, object, k / HALVES, k % HALVES), h)) return false;
+            if (k >= HALVES && h == Before(k - HALVES)) {
+                index.push_back(index[k - HALVES]);
+            } else {
+                index.push_back((unsigned)halves.size());
+                halves.push_back(std::move(h));
+            }
+        }
+        return true;
+    }
 };
 static std::vector<Watched> g_watched;
 static bool g_taken = false;
@@ -371,10 +395,7 @@ static void Shown(std::vector<Watched>& out)
             s.kind = kind;
             s.object = object;
             s.records = records;
-            s.halves.resize((size_t)records * HALVES);
-            bool ok = true;
-            for (unsigned k = 0; k < records * HALVES && ok; k++) ok = ReadHalf(HalfAt(kind, object, k / HALVES, k % HALVES), s.halves[k]);
-            if (!ok) continue;
+            if (!s.Capture()) continue;
             out.push_back(std::move(s));
             taken[kind]++;
         }
@@ -398,7 +419,7 @@ static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const
     const char* why = !GuardedRef(s.kind, s.object, ref) ? "it is not in the world's list"
                                                          : Encode(s.kind, ref, s.records, record, half, now, w);
     // Put back at once: the command makes the change on every PC.
-    bool back = Replace(at, s.halves[(size_t)record * HALVES + half]);
+    bool back = Replace(at, s.Before(record * HALVES + half));
     if (why || !back) {
         Logf("republicmp  CARGO: %s %u (%s) of a %s not shared - %s", kRecordText[s.kind], record, half ? "unloading" : "loading",
              kObjectText[s.kind], why ? why : "it could not be put back", back ? "nothing is done" : "it stays on this PC");
@@ -414,10 +435,10 @@ void CargoSettings_After(bool simBusy)
     if (!simBusy && Commands_TakeUi() && Commands_ApplyEpoch() == g_epoch) {
         for (const Watched& s : g_watched) {
             if (RecordCount(s.kind, s.object) != s.records) continue; // a record added or removed: not compared
+            Half now;
             for (unsigned k = 0; k < s.records * HALVES; k++) {
                 U64 at = HalfAt(s.kind, s.object, k / HALVES, k % HALVES);
-                Half now;
-                if (!ReadHalf(at, now) || now == s.halves[k]) continue;
+                if (!ReadHalf(at, now) || now == s.Before(k)) continue;
                 Take(s, k / HALVES, k % HALVES, at, now);
             }
         }
