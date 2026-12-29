@@ -2,6 +2,7 @@
 // See join_tool.h. Follows SoylentGreed's join route (RepublicLAN, read
 // against the disassembly of 1.1.1.9).
 #include "join_tool.h"
+#include "join_target.h"
 #include "commands.h"
 #include "../world/view_list_scope.h"
 #include <math.h>
@@ -216,15 +217,8 @@ static int WriteOwn(U64 world, const OwnState& s)
     return cleared;
 }
 
-// The node the command names here: the same table, the node with the same
-// position. The list's order can differ between PCs (one PC's own previews
-// add and take nodes), so a node not at the sender's place is looked for by
-// its position in the whole list; *moved is its place here then. A node's
-// position can differ in its last bits between PCs (0.0001 m was seen): with
-// no exact match the nearest node within SAME_NODE counts, when no other node
-// is within OTHER_NODE.
-#define SAME_NODE 0.01f
-#define OTHER_NODE 0.5f
+// The node must still be unambiguous and have two edges. Another command
+// may have changed it between the pick and this click frame.
 static const char* Decode(U64 world, const JoinMsg& m, U64& network, U64& node, int* moved)
 {
     network = node = 0;
@@ -235,44 +229,29 @@ static const char* Decode(U64 world, const JoinMsg& m, U64& network, U64& node, 
     U64 b = 0;
     unsigned c = 0;
     if (!List(nets[m.table] + NODES, b, c)) return "the network's nodes are unreadable here";
-    U64 at = m.node < c ? Q(b + (U64)m.node * 8) : 0;
-    if (!at || memcmp((const void*)(at + NODE_POS), m.point, 12) != 0) {
-        at = 0;
-        float nearest = 1.0e30f, second = 1.0e30f;
-        U64 closest = 0;
-        int closestAt = -1;
-        for (unsigned i = 0; i < c; i++) {
-            U64 p = Q(b + (U64)i * 8);
-            if (!p) continue;
-            const float* pos = (const float*)(p + NODE_POS);
-            float dx = pos[0] - m.point[0], dy = pos[1] - m.point[1], dz = pos[2] - m.point[2];
-            float d = dx * dx + dy * dy + dz * dz;
-            if (d < nearest) {
-                second = nearest;
-                nearest = d;
-                closest = p;
-                closestAt = (int)i;
-            } else if (d < second) {
-                second = d;
-            }
-            if (memcmp(pos, m.point, 12) != 0) continue;
-            if (at) return "two nodes are at that position here";
-            at = p;
-            *moved = (int)i;
-        }
-        if (!at && closest && nearest <= SAME_NODE * SAME_NODE && second > OTHER_NODE * OTHER_NODE) {
-            at = closest;
-            *moved = closestAt != (int)m.node ? closestAt : -1;
-            Logf("republicmp  JOIN: node #%u of network %u is %.4f m from the sender's position here", m.node, m.table, sqrtf(nearest));
-        }
-        if (!at) {
-            static char why[96];
-            _snprintf_s(why, sizeof(why), _TRUNCATE, "no node is at that position here (the nearest %.4f m)", sqrtf(nearest));
-            return why;
-        }
+    auto nodeAt = [&](unsigned i) { return Q(b + (U64)i * 8); };
+    JoinTarget target = FindJoinTarget(m.point, c,
+        [&](unsigned i) {
+            U64 p = nodeAt(i);
+            return p ? (const float*)(p + NODE_POS) : nullptr;
+        },
+        [&](unsigned i) {
+            U64 edges = 0;
+            unsigned count = 0;
+            return List(nodeAt(i) + NODE_EDGES, edges, count) && count == 2;
+        });
+    if (target.refusal) return target.refusal;
+    if (target.index < 0) {
+        static char why[96];
+        _snprintf_s(why, sizeof(why), _TRUNCATE, "no node is at that position here (the nearest %.4f m)", sqrtf(target.distanceSq));
+        return why;
     }
+    if (target.distanceSq > 0)
+        Logf("republicmp  JOIN: node #%u of network %u is %.4f m from the sender's position here", m.node, m.table,
+             sqrtf(target.distanceSq));
+    if (target.index != (int)m.node) *moved = target.index;
     network = nets[m.table];
-    node = at;
+    node = nodeAt(target.index);
     return nullptr;
 }
 
