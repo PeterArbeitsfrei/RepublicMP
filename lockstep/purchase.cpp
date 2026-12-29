@@ -385,7 +385,9 @@ static void PlayBuySound(BYTE* world, BYTE* type)
 
 bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
 {
-    if (!pressed || !Commands_TakeLocal()) return pressed;
+    // Buy is a window click. A simulation step or a command on another
+    // thread must not let the native purchase run only on the clicking PC.
+    if (!pressed || !Commands_TakeUi()) return pressed;
     if (caller->Rip != (DWORD64)(g_exeBase + PRESS_RETURN_RVA)) return pressed;
     PurchaseMsg m;
     const char* why = "";
