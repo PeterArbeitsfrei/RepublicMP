@@ -47,6 +47,7 @@ static WalletsHalfRule g_halfRule = nullptr;
 
 static double& Rubles() { return *(double*)(g_exeBase + WORLD_RVA + WORLD_RUBLES); }
 static double& Dollars() { return *(double*)(g_exeBase + WORLD_RVA + WORLD_DOLLARS); }
+static bool Unlimited() { return g_exeBase[WORLD_RVA + WORLD_UNLIMITED] != 0; }
 
 static int HalfOfPlayer(int player)
 {
@@ -70,7 +71,7 @@ static void ShowLocal()
 static void SettleSim()
 {
     double dRub = Rubles() - g_simBase.rub, dUsd = Dollars() - g_simBase.usd;
-    if (*(unsigned char*)(g_exeBase + WORLD_RVA + WORLD_UNLIMITED)) {
+    if (Unlimited()) {
         g_accounts[0].rub = g_accounts[1].rub = Rubles();
         g_accounts[0].usd = g_accounts[1].usd = Dollars();
     } else if (dRub != 0.0 || dUsd != 0.0) {
@@ -99,8 +100,14 @@ static void LoadScope(int scope)
 {
     g_scope = scope;
     if (scope < 0) {
-        g_simBase.rub = g_accounts[0].rub + g_accounts[1].rub;
-        g_simBase.usd = g_accounts[0].usd + g_accounts[1].usd;
+        // In unlimited mode SettleSim mirrors one balance to both halves.
+        // Adding the copies doubles it on each return from a building or
+        // a local tool. Use half 0 on both PCs even if a save differs by half.
+        g_simBase = g_accounts[0];
+        if (!Unlimited()) {
+            g_simBase.rub += g_accounts[1].rub;
+            g_simBase.usd += g_accounts[1].usd;
+        }
         Rubles() = g_simBase.rub;
         Dollars() = g_simBase.usd;
     } else {
