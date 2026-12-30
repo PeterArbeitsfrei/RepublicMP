@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See cancel_tool.h.
 #include "cancel_tool.h"
+#include "../world/road_identity.h"
 #include "commands.h"
 #include <math.h>
 #include <string.h>
@@ -151,7 +152,8 @@ bool CancelTool_Install()
 // Every PC, at the boundary
 // ---------------------------------------------------------------------------
 
-// The edge the command names here: the same table, the edge at its place with the same ends.
+// The edge list may have moved since the click. Only one edge in this
+// network may have the two ends, in either order.
 static const char* Decode(const CancelMsg& m, U64& network, U64& edge)
 {
     network = edge = 0;
@@ -160,12 +162,19 @@ static const char* Decode(const CancelMsg& m, U64& network, U64& edge)
     if (n != m.networks || m.table >= n || !nets[m.table]) return "the network table differs here";
     U64 b = 0;
     unsigned c = 0;
-    if (!List(nets[m.table] + EDGES, b, c) || m.edge >= c) return "the edge's place is not in the network here";
-    U64 at = Q(b + (U64)m.edge * 8);
-    float ends[2][3];
-    if (!at || !Ends(at, ends) || memcmp(ends, m.ends, sizeof(ends)) != 0) return "another edge is at that place here";
+    if (!List(nets[m.table] + EDGES, b, c)) return "the network's edges are unreadable";
+    RoadIdentity::Match match = {};
+    for (unsigned i = 0; i < c; ++i) {
+        U64 at = Q(b + (U64)i * 8);
+        float ends[2][3];
+        if (!at || !Ends(at, ends)) continue;
+        // The whole edge goes away, so even a loop needs no direction.
+        if (RoadIdentity::Order(m.ends[0], m.ends[1], ends[0], ends[1]) &&
+            !match.Add(at, RoadIdentity::Forward)) return "more than one edge has these ends";
+    }
+    if (!match.edge) return "no edge has these ends";
     network = nets[m.table];
-    edge = at;
+    edge = match.edge;
     return nullptr;
 }
 
