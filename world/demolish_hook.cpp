@@ -11,8 +11,6 @@
 #define VEC_BUILDINGS_BEGIN_RVA 0x9E6A18 // = thisPtr+0x11b08, the list terrain_demolish hovers over
 #define VEC_BUILDINGS_END_RVA 0x9E6A20
 #define OBJ_POS_OFFSET 0x350
-#define OBJ_TYPE_OFFSET 0x318          // building type record
-#define TYPE_CATEGORY_OFFSET 0x360     // int category in the type record
 #define OBJ_DEMOLISH_FLAG_OFFSET 0xeb1 // zeroed by both player paths before the call
 
 // mov rax,rsp / mov [rax+20],r9b / mov [rax+18],r8b / mov [rax+10],rdx -
@@ -49,43 +47,32 @@ static bool IsInBuildingsVector(__int64 building)
     return false;
 }
 
-static int BuildingCategory(__int64 building)
-{
-    __int64 type = *(__int64*)(building + OBJ_TYPE_OFFSET);
-    return type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
-}
-
 // Lockstep (lockstep/commands): a local demolition becomes a command and is
 // not made here; every PC demolishes the building at the next tick boundary
-// (Buildings_ApplyDemolishCommand finds it by position and category). True
-// when it was taken.
-static bool DemolishAsCommand(__int64 thisPtr, __int64 building, const unsigned long long args[5])
+// (Buildings_ApplyDemolishCommand checks its origin, position and type).
+// If a preceding edit removed the target, consume the stale request too.
+static void DemolishAsCommand(__int64 building, const unsigned long long args[5])
 {
     BuildingMsg msg = {};
     __try {
-        if (thisPtr != (__int64)(g_exeBase + WORLD_THIS_RVA) || !building || !IsInBuildingsVector(building)) {
-            // Then the game demolishes it on this PC only: said in the log.
+        if (!building || !IsInBuildingsVector(building)) {
             static int s_logged = 0;
             if (s_logged < 20) {
                 ++s_logged;
-                Logf("republicmp  DEMOLISH: not made a command - %s; demolished on this PC only",
-                     thisPtr != (__int64)(g_exeBase + WORLD_THIS_RVA) ? "another world object"
-                     : !building ? "no building" : "the building is not in the building list");
+                Logf("republicmp  DEMOLISH: target no longer in the building list - nothing removed");
             }
-            return false;
+            return;
         }
-        const float* p = (const float*)(building + OBJ_POS_OFFSET);
-        msg.kind = BUILDING_DEMOLISH;
-        msg.x = p[0];
-        msg.y = p[1];
-        msg.z = p[2];
-        msg.demolishCategory = BuildingCategory(building);
+        if (!Buildings_CaptureDemolitionTarget(building, msg)) {
+            Logf("republicmp  DEMOLISH: unavailable or ambiguous target - nothing removed");
+            return;
+        }
         for (int k = 0; k < 5; k++) msg.demolishArgs[k] = args[k];
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        Logf("republicmp  DEMOLISH: cannot capture building - nothing removed");
+        return;
     }
     Commands_Submit(LS_CMD_DEMOLISH, &msg, sizeof(msg));
-    return true;
 }
 
 static bool DemolishRefusedHere(__int64 building)
@@ -114,7 +101,8 @@ static void HookedDemolish(__int64 thisPtr, __int64 building,
     if (depth == 1 && !LocalBuilds_InBuildingPlacement() && !Buildings_IsApplyingCommand() &&
         !Networks_IsApplyingCommand() && g_terrainApplyingCommand == 0) {
         unsigned long long args[5] = { p3, p4, p5, p6, p7 };
-        if (Commands_TakeLocal() && DemolishAsCommand(thisPtr, building, args)) {
+        if (thisPtr == (__int64)(g_exeBase + WORLD_THIS_RVA) && Commands_TakeLocal()) {
+            DemolishAsCommand(building, args);
             InterlockedDecrement(&g_depth);
             return;
         }

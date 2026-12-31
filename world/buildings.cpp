@@ -8,6 +8,7 @@
 #include "menus_closed.h"
 #include "../game/input_block.h" // InputBlock_HoldInNeutral
 #include "../lockstep/commands.h" // Commands_PointInArea
+#include "../determinism/site_watch.h" // SiteWatch_BuildingOrigin
 #include <vector>
 #include <algorithm>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #define OBJ_TYPE_OFFSET 0x318            // building type record
 #define OBJ_PROGRESS_OFFSET 0x604        // float: construction progress, 0..1
 #define TYPE_CATEGORY_OFFSET 0x360       // int category in the type record
+#define TYPE_SUBTYPE_OFFSET 0x364        // as in lockstep/call_home
 
 // thisPtr placement inputs.
 #define CURSOR_X_OFFSET 0xf6c
@@ -241,31 +243,58 @@ static void DescribeNewObjects(float x, float z, char* out, size_t outSize)
     }
 }
 
-// The local building at `pos` (0.5 m in x/z, 1 m in y) with this type
-// category (-1 = any), nearest first; 0 if none.
-static __int64 FindBuildingAt(float x, float y, float z, int category)
+// An earlier save in the same batch can zero or renumber obj+0. Match
+// the creation event instead, with a millimetre of slack for coordinates.
+// Never break a tie by list order or by the native index.
+static bool FindDemolitionTarget(const BuildingMsg& m, __int64& found)
 {
-    __int64 found = 0;
-    float bestD = 1e30f;
+    constexpr float tolerance = 0.001f;
+    found = 0;
+    if (m.kind != BUILDING_DEMOLISH || !m.demolishOrigin ||
+        !isfinite(m.x) || !isfinite(m.y) || !isfinite(m.z)) return false;
     __try {
         __int64* it = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_BEGIN_RVA);
         __int64* end = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_END_RVA);
+        if ((!it && end) || end < it) return false;
         for (; it && it < end; ++it) {
             __int64 b = *it;
             if (!b) continue;
             const float* p = (const float*)(b + OBJ_POS_OFFSET);
-            float dx = p[0] - x, dz = p[2] - z;
-            if (fabsf(dx) >= 0.5f || fabsf(dz) >= 0.5f || fabsf(p[1] - y) >= 1.0f) continue;
+            if (!(fabsf(p[0] - m.x) < tolerance && fabsf(p[1] - m.y) < tolerance &&
+                  fabsf(p[2] - m.z) < tolerance)) continue;
             __int64 type = *(__int64*)(b + OBJ_TYPE_OFFSET);
             int cat = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
-            if (category >= 0 && cat != category) continue;
-            float d = dx * dx + dz * dz;
-            if (d < bestD) { bestD = d; found = b; }
+            int sub = type ? *(int*)(type + TYPE_SUBTYPE_OFFSET) : -1;
+            if (cat != m.demolishCategory || sub != m.demolishSubtype) continue;
+            const auto origin = SiteWatch_BuildingOrigin((BYTE*)b);
+            if (!origin) return false;
+            if (origin != m.demolishOrigin) continue;
+            if (found && found != b) return false;
+            found = b;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        found = 0;
+        return false;
     }
-    return found;
+    return true;
+}
+
+bool Buildings_CaptureDemolitionTarget(__int64 building, BuildingMsg& msg)
+{
+    __try {
+        const float* p = (const float*)(building + OBJ_POS_OFFSET);
+        __int64 type = *(__int64*)(building + OBJ_TYPE_OFFSET);
+        msg.kind = BUILDING_DEMOLISH;
+        msg.x = p[0];
+        msg.y = p[1];
+        msg.z = p[2];
+        msg.demolishCategory = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
+        msg.demolishSubtype = type ? *(int*)(type + TYPE_SUBTYPE_OFFSET) : -1;
+        msg.demolishOrigin = SiteWatch_BuildingOrigin((BYTE*)building);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    __int64 found;
+    return FindDemolitionTarget(msg, found) && found == building;
 }
 
 // ---------------------------------------------------------------------------
@@ -624,18 +653,21 @@ bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg)
 // Demolition
 // ---------------------------------------------------------------------------
 
-// Demolishes the local building at the clicking PC's position. Returns false
-// only if the engine call threw; a building that is not there (already gone)
-// counts as done.
+// An already removed building counts as done. A failed lookup does not.
 bool Buildings_ApplyDemolishCommand(const BuildingMsg& msg)
 {
-    __int64 found = FindBuildingAt(msg.x, msg.y, msg.z, msg.demolishCategory);
+    __int64 found = 0;
+    if (!FindDemolitionTarget(msg, found)) {
+        Logf("republicmp  BUILDINGS: invalid, unreadable or ambiguous demolition target - skipped");
+        return false;
+    }
     if (!found) {
         Logf("republicmp  BUILDINGS: demolish at (%.2f,%.2f,%.2f) category=%d - no such building here (already gone), skipped",
              msg.x, msg.y, msg.z, msg.demolishCategory);
         return true;
     }
 
+    if (!Commands_BuildingInArea(found)) return false;
     InterlockedIncrement(&g_applyingRemote);
     bool ok = DemolishHook_CallOriginal(GetPlacementManagerThisPtr(), found, msg.demolishArgs);
     InterlockedDecrement(&g_applyingRemote);
