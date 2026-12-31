@@ -6,14 +6,11 @@
 #include "buildings.h"     // BuildingMsg, Buildings_IsApplyingCommand
 #include "networks.h"      // Networks_IsApplyingCommand
 #include "../lockstep/commands.h"
-#include <math.h>
 
 #define WORLD_THIS_RVA 0x9D4F10
 #define VEC_BUILDINGS_BEGIN_RVA 0x9E6A18 // = thisPtr+0x11b08, the list terrain_demolish hovers over
 #define VEC_BUILDINGS_END_RVA 0x9E6A20
 #define OBJ_POS_OFFSET 0x350
-#define OBJ_TYPE_OFFSET 0x318          // building type record
-#define TYPE_CATEGORY_OFFSET 0x360     // int category in the type record
 #define OBJ_DEMOLISH_FLAG_OFFSET 0xeb1 // zeroed by both player paths before the call
 
 // mov rax,rsp / mov [rax+20],r9b / mov [rax+18],r8b / mov [rax+10],rdx -
@@ -50,15 +47,9 @@ static bool IsInBuildingsVector(__int64 building)
     return false;
 }
 
-static int BuildingCategory(__int64 building)
-{
-    __int64 type = *(__int64*)(building + OBJ_TYPE_OFFSET);
-    return type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
-}
-
 // Lockstep (lockstep/commands): a local demolition becomes a command and is
 // not made here; every PC demolishes the building at the next tick boundary
-// (Buildings_ApplyDemolishCommand checks its id, position and category).
+// (Buildings_ApplyDemolishCommand checks its origin, position and type).
 // If a preceding edit removed the target, consume the stale request too.
 static void DemolishAsCommand(__int64 building, const unsigned long long args[5])
 {
@@ -72,14 +63,10 @@ static void DemolishAsCommand(__int64 building, const unsigned long long args[5]
             }
             return;
         }
-        const float* p = (const float*)(building + OBJ_POS_OFFSET);
-        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return;
-        msg.kind = BUILDING_DEMOLISH;
-        msg.demolishId = (unsigned long long)*(unsigned*)building + 1;
-        msg.x = p[0];
-        msg.y = p[1];
-        msg.z = p[2];
-        msg.demolishCategory = BuildingCategory(building);
+        if (!Buildings_CaptureDemolitionTarget(building, msg)) {
+            Logf("republicmp  DEMOLISH: unavailable or ambiguous target - nothing removed");
+            return;
+        }
         for (int k = 0; k < 5; k++) msg.demolishArgs[k] = args[k];
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  DEMOLISH: cannot capture building - nothing removed");

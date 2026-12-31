@@ -9,8 +9,8 @@
 // Every PC calls the same function with them, so each engine redoes
 // snapping, auto-connections, access roads and helper objects itself.
 //
-// Demolition: the building is found by id, position (obj+0x350) and type
-// category (type+0x360) and the engine's demolish function FUN_140168730 runs
+// Demolition: the building is found by creation event, position and type.
+// The engine's demolish function FUN_140168730 runs
 // with the clicking PC's arguments (world/demolish_hook).
 #pragma once
 
@@ -29,9 +29,12 @@ struct BuildingMsg {
     float cursorRot;            // placement yaw input (radians)
     union {
         unsigned long long param5;     // PLACE: the creating call's param_5
-        unsigned long long demolishId; // DEMOLISH: building id + 1, zero means missing
+        unsigned long long demolishOrigin; // DEMOLISH: shared load, command or tick
     };
-    int mirrored;               // building mirrored (world+0x11db1)
+    union {
+        int mirrored;           // PLACE: building mirrored (world+0x11db1)
+        int demolishSubtype;    // DEMOLISH: type+0x364, -1 = no type
+    };
     // DEMOLISH only
     int demolishCategory;       // *(obj+0x318)+0x360, -1 = no type
     unsigned long long demolishArgs[5]; // FUN_140168730's p3..p7, raw
@@ -53,4 +56,7 @@ bool Buildings_IsApplyingCommand();
 bool Buildings_ApplyPlacementCommand(const BuildingMsg& msg);
 // The building tool's searches for buildings to connect to (see buildings.cpp).
 bool Buildings_InstallLinkSearch();
+// For a building still in the world's list. Reject ambiguous selections
+// now, before another queued command can remove one of the matches.
+bool Buildings_CaptureDemolitionTarget(__int64 building, BuildingMsg& msg);
 bool Buildings_ApplyDemolishCommand(const BuildingMsg& msg);

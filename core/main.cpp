@@ -149,7 +149,7 @@ static int InstallHooks()
 
     bool okSiteWatch = SiteWatch_Install();
     Logf("republicmp  site watch hooks: %d%s", okSiteWatch,
-         okSiteWatch ? "" : " - the construction site watch does not see sites made or destroyed");
+         okSiteWatch ? "" : " - building lifetime tracking unavailable, lockstep cannot start");
 
     bool okLabels = Rename_InstallLabelRefresh();
     Logf("republicmp  city label refresh: %d%s", okLabels, okLabels ? "" : " - a shared city name shows when its card is opened");

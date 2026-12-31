@@ -174,6 +174,7 @@ void Determinism_CommandBegin(unsigned long long seq)
     if (t_commandSites) t_commandSites->calls.clear();
 }
 void Determinism_CommandEnd() { t_inCommand = false; }
+unsigned long long Determinism_CommandSequence() { return t_inCommand ? t_commandSeq : 0; }
 void Determinism_PrivateBegin() { ++t_privateDepth; }
 void Determinism_PrivateEnd() { --t_privateDepth; }
 void Determinism_SetPrivateWorker(DWORD thread) { InterlockedExchange(&g_privateWorker, (LONG)thread); }
@@ -952,7 +953,10 @@ static void HookedLoadWorld(void)
     o_loadWorld();
     EmptyWorkerVehicles();
     AfterLoadFiles();
-    if (session || g_probeState == PROBE_WAIT_LOAD) SiteWatch_Reset();
+    if (session || g_probeState == PROBE_WAIT_LOAD) {
+        if (session) g_stepCount = 0;
+        SiteWatch_Reset();
+    }
     if (session) {
         // The same start on both PCs as a probe run gets: the shared
         // simulation begins at this load, paused until a player resumes.
@@ -961,7 +965,6 @@ static void HookedLoadWorld(void)
         SimPatches_ResetSearches();
         ResetFrames();
         g_paused = true;
-        g_stepCount = 0;
         // The draws from here on: the world's own seed (in the save, the same
         // on every PC) and the date the save was made, so each world and
         // each load of it draws its own numbers - LOCKSTEP_SEED alone
@@ -1054,6 +1057,12 @@ void Determinism_ToolScopeEnd()
 
 bool Determinism_BeginSession(bool host)
 {
+    // Either PC can receive a demolition. Replaying without its lifetime
+    // data on just one side would leave different buildings on the map.
+    if (!SiteWatch_LifetimesReady()) {
+        Logf("republicmp  LOCKSTEP: building lifetime tracking unavailable");
+        return false;
+    }
     if (!g_framesReady || g_probeBusy) return false;
     g_remoteBoost = g_sentBoost = 0;
     g_sessionHost = host;

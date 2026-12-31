@@ -36,7 +36,11 @@ void SiteWatch_Reset();
 // logged then).
 void SiteWatch_Check(const char* phase, bool tick);
 
-// The object hooks (idle while the watch is off).
+// Building lifetime tracking runs even with the diagnostic off. A shared
+// load, command or simulation step identifies when this object appeared.
+// Zero if tracking is unavailable. No local address goes on the wire.
+unsigned long long SiteWatch_BuildingOrigin(unsigned char* building);
+bool SiteWatch_LifetimesReady();
 bool SiteWatch_Install();
 // Around one site's construction update (determinism/sim_patches).
 void SiteWatch_UpdateBefore(BYTE* building);

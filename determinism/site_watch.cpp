@@ -42,6 +42,12 @@ struct SiteState {
 static bool g_on = false;
 static CRITICAL_SECTION g_watchLock;
 static std::unordered_map<BYTE*, SiteState> g_sites;
+// A save can renumber every building. Remember new objects by the event
+// that made them instead. Local pointer values and constructor call order
+// can differ on the two PCs. Only the event travels with a demolition.
+static std::unordered_map<BYTE*, unsigned long long> g_origins;
+static bool g_lifetimeHooks = false, g_originsValid = false;
+static unsigned long long g_loadStep = 0;
 static bool g_looked = false; // g_sites holds a look of this world
 static int g_lines = 0;
 
@@ -73,11 +79,24 @@ static volatile LONG g_madeLines = 0;
 void SiteWatch_Reset()
 {
     InterlockedExchange(&g_madeLines, 0);
-    if (!g_on) return;
     LockScope lock(g_watchLock);
+    g_origins.clear();
+    g_originsValid = g_lifetimeHooks;
+    // Both probe runs share a step counter, but each loads the same world.
+    g_loadStep = Determinism_StepCount();
     g_sites.clear();
     g_looked = false;
     g_lines = 0;
+}
+
+bool SiteWatch_LifetimesReady() { return g_lifetimeHooks; }
+
+unsigned long long SiteWatch_BuildingOrigin(BYTE* building)
+{
+    LockScope lock(g_watchLock);
+    if (!g_originsValid) return 0;
+    auto it = g_origins.find(building);
+    return it == g_origins.end() ? 1 : it->second; // 1: already in the shared save
 }
 
 // One building as a site; false: not a site (or unreadable). `any`: a
@@ -291,6 +310,14 @@ static SiteFreeFn g_origFree = nullptr;
 static BYTE* HookedMake(BYTE* memory)
 {
     BYTE* b = g_origMake(memory);
+    if (b && Determinism_IsActive() && !Determinism_WorldLoading()) {
+        // Commands start at 1. A tick's count advances after Late.
+        const auto seq = Determinism_CommandSequence();
+        LockScope lock(g_watchLock);
+        const auto origin = seq ? 2 * seq + 1 : 2 * (Determinism_StepCount() - g_loadStep + 1);
+        if (g_originsValid && !Guard_Call("building origin", [&] { g_origins[b] = origin; }))
+            g_originsValid = false;
+    }
     if (Watching()) {
         LockScope lock(g_watchLock);
         if (LineAllowed()) {
@@ -317,9 +344,10 @@ static BYTE* HookedMake(BYTE* memory)
 static unsigned long long HookedFree(BYTE* building)
 {
     SiteState s;
-    if (Watching() && building) {
+    if (building && Determinism_IsActive() && !Determinism_WorldLoading()) {
         // A new object at the same address is another site, not this one changed.
         LockScope lock(g_watchLock);
+        g_origins.erase(building);
         g_sites.erase(building);
     }
     if (Watching() && building && ReadSite(building, s)) {
@@ -348,5 +376,6 @@ bool SiteWatch_Install()
                                   sizeof(kMakeExpect), "republicmp site watch: building made");
     bool destroy = InstallInlineHook(g_exeBase + SITE_FREE_RVA, (void*)HookedFree, (void**)&g_origFree, kFreeExpect,
                                      sizeof(kFreeExpect), "republicmp site watch: building destroyed");
-    return make && destroy;
+    g_lifetimeHooks = make && destroy;
+    return g_lifetimeHooks;
 }

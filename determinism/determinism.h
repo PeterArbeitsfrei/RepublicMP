@@ -103,6 +103,8 @@ float Determinism_CommandRandFloat(unsigned site, float a, float b);
 // PC whatever each one drew before at the same sites.
 void Determinism_CommandBegin(unsigned long long seq);
 void Determinism_CommandEnd();
+// Shared command number on the replay thread, zero outside a command.
+unsigned long long Determinism_CommandSequence();
 // The shared stream's draws so far per call site (an exe RVA), sorted by site:
 // which 0 the simulation thread, 1 the early worker. Main thread, between
 // ticks. False: no such thread.

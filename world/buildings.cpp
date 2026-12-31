@@ -8,6 +8,7 @@
 #include "menus_closed.h"
 #include "../game/input_block.h" // InputBlock_HoldInNeutral
 #include "../lockstep/commands.h" // Commands_PointInArea
+#include "../determinism/site_watch.h" // SiteWatch_BuildingOrigin
 #include <vector>
 #include <algorithm>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #define OBJ_TYPE_OFFSET 0x318            // building type record
 #define OBJ_PROGRESS_OFFSET 0x604        // float: construction progress, 0..1
 #define TYPE_CATEGORY_OFFSET 0x360       // int category in the type record
+#define TYPE_SUBTYPE_OFFSET 0x364        // as in lockstep/call_home
 
 // thisPtr placement inputs.
 #define CURSOR_X_OFFSET 0xf6c
@@ -241,13 +243,14 @@ static void DescribeNewObjects(float x, float z, char* out, size_t outSize)
     }
 }
 
-// A held frame may queue two demolitions before either runs. Never retarget
-// the second to a neighbouring site or a replacement at the same position.
-// Use the id checked by Ref_BuildingAt, independently of vector order.
+// An earlier save in the same batch can zero or renumber obj+0. Match
+// the creation event instead, with a millimetre of slack for coordinates.
+// Never break a tie by list order or by the native index.
 static bool FindDemolitionTarget(const BuildingMsg& m, __int64& found)
 {
+    constexpr float tolerance = 0.001f;
     found = 0;
-    if (m.kind != BUILDING_DEMOLISH || !m.demolishId || m.demolishId > 0x100000000ull ||
+    if (m.kind != BUILDING_DEMOLISH || !m.demolishOrigin ||
         !isfinite(m.x) || !isfinite(m.y) || !isfinite(m.z)) return false;
     __try {
         __int64* it = *(__int64**)((uintptr_t)g_exeBase + VEC_BUILDINGS_BEGIN_RVA);
@@ -255,12 +258,17 @@ static bool FindDemolitionTarget(const BuildingMsg& m, __int64& found)
         if ((!it && end) || end < it) return false;
         for (; it && it < end; ++it) {
             __int64 b = *it;
-            if (!b || *(unsigned*)b != (unsigned)(m.demolishId - 1)) continue;
+            if (!b) continue;
             const float* p = (const float*)(b + OBJ_POS_OFFSET);
-            if (!(fabsf(p[0] - m.x) < 0.5f && fabsf(p[1] - m.y) < 1.0f && fabsf(p[2] - m.z) < 0.5f)) continue;
+            if (!(fabsf(p[0] - m.x) < tolerance && fabsf(p[1] - m.y) < tolerance &&
+                  fabsf(p[2] - m.z) < tolerance)) continue;
             __int64 type = *(__int64*)(b + OBJ_TYPE_OFFSET);
             int cat = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
-            if (cat != m.demolishCategory) continue;
+            int sub = type ? *(int*)(type + TYPE_SUBTYPE_OFFSET) : -1;
+            if (cat != m.demolishCategory || sub != m.demolishSubtype) continue;
+            const auto origin = SiteWatch_BuildingOrigin((BYTE*)b);
+            if (!origin) return false;
+            if (origin != m.demolishOrigin) continue;
             if (found && found != b) return false;
             found = b;
         }
@@ -268,6 +276,25 @@ static bool FindDemolitionTarget(const BuildingMsg& m, __int64& found)
         return false;
     }
     return true;
+}
+
+bool Buildings_CaptureDemolitionTarget(__int64 building, BuildingMsg& msg)
+{
+    __try {
+        const float* p = (const float*)(building + OBJ_POS_OFFSET);
+        __int64 type = *(__int64*)(building + OBJ_TYPE_OFFSET);
+        msg.kind = BUILDING_DEMOLISH;
+        msg.x = p[0];
+        msg.y = p[1];
+        msg.z = p[2];
+        msg.demolishCategory = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
+        msg.demolishSubtype = type ? *(int*)(type + TYPE_SUBTYPE_OFFSET) : -1;
+        msg.demolishOrigin = SiteWatch_BuildingOrigin((BYTE*)building);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    __int64 found;
+    return FindDemolitionTarget(msg, found) && found == building;
 }
 
 // ---------------------------------------------------------------------------

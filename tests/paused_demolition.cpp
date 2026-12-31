@@ -7,6 +7,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../world/demolish_hook.cpp"
 #include "../world/buildings.cpp"
+#include "../determinism/site_watch.cpp"
 
 static bool capturing = true, placement, area = true;
 static unsigned captured, calls, failures;
@@ -15,7 +16,18 @@ static __int64 last;
 volatile long g_terrainApplyingCommand;
 UniversalFn g_origUniversal = nullptr;
 void Logf(const char*, ...) {}
-bool InstallInlineHook(void*, void*, void**, const BYTE*, size_t, const char*) { return false; }
+static unsigned sequence, step;
+static bool lifetimeHooks;
+bool InstallInlineHook(void*, void*, void**, const BYTE*, size_t, const char*) { return lifetimeHooks; }
+int Profile_GetInt(const char*, const char*, int def) { return def; }
+void Profile_SetInt(const char*, const char*, int) {}
+bool Host_LowHeapPointer(unsigned long long) { return false; }
+bool Determinism_IsActive() { return true; }
+bool Determinism_IsStepFrame() { return false; }
+bool Determinism_WorldLoading() { return false; }
+unsigned long long Determinism_StepCount() { return step; }
+unsigned long long Determinism_CommandSequence() { return sequence; }
+bool Commands_Applying() { return sequence != 0; }
 BYTE* AllocNear(BYTE*, SIZE_T) { return nullptr; }
 bool Commands_TakeLocal() { return capturing; }
 bool Commands_ChecksHere() { return false; }
@@ -50,7 +62,16 @@ alignas(8) static BYTE image[0xA55000], buildings[3][0x1000], type[0x380];
 
 int main()
 {
-    g_exeBase = image;
+    ModHost host = { (HMODULE)image, image, sizeof(image) };
+    SiteWatch_Bind(&host);
+    CHECK(!SiteWatch_Install() && !SiteWatch_LifetimesReady());
+    SiteWatch_Reset();
+    CHECK(!SiteWatch_BuildingOrigin(buildings[0]));
+    lifetimeHooks = true;
+    CHECK(SiteWatch_Install() && SiteWatch_LifetimesReady());
+    SiteWatch_Reset();
+    g_origMake = [](BYTE* b) { return b; };
+    g_origFree = [](BYTE*) { return 0ull; };
     g_origDemolish = Native;
     const auto world = (__int64)(image + WORLD_THIS_RVA);
     const auto a = (__int64)buildings[0], b = (__int64)buildings[1], replacement = (__int64)buildings[2];
@@ -73,6 +94,17 @@ int main()
     last = 0;
     CHECK(Buildings_ApplyDemolishCommand(pending) && last == b);
 
+    // A queued save runs first. Both native indices can stay zero until
+    // simulation resumes, then the old index can belong to the neighbour.
+    *(unsigned*)b = 0;
+    last = 0;
+    CHECK(Buildings_ApplyDemolishCommand(pending) && last == b);
+    *(unsigned*)a = 1;
+    *(unsigned*)b = 23;
+    last = 0;
+    CHECK(Buildings_ApplyDemolishCommand(pending) && last == b);
+    *(unsigned*)a = 0;
+
     // An earlier command removed the site and a different one now occupies its place.
     list[0] = replacement;
     last = 0;
@@ -94,16 +126,17 @@ int main()
     bad.x = NAN;
     CHECK(!Buildings_ApplyDemolishCommand(bad) && !last);
     bad = pending;
-    bad.demolishId = 0;
+    bad.demolishOrigin = 0;
     CHECK(!Buildings_ApplyDemolishCommand(bad) && !last);
-    CHECK(pending.demolishId == 1);
+    CHECK(pending.demolishOrigin == 1);
     bad = pending;
     bad.demolishCategory = 7;
     CHECK(Buildings_ApplyDemolishCommand(bad) && !last);
     // Neither list order nor the first match should break a tie.
-    *(unsigned*)replacement = *(unsigned*)a;
     *(__int64*)(replacement + OBJ_TYPE_OFFSET) = 0;
     CHECK(!Buildings_ApplyDemolishCommand(pending) && !last);
+    HookedDemolish(world, a, 1, 2, 3, 4, 5);
+    CHECK(captured == 2 && !last);
 
     // Nested work belongs to its placement, and ordinary single player stays native.
     calls = 0;
@@ -115,6 +148,52 @@ int main()
     placement = capturing = false;
     HookedDemolish(world, a, 0, 0, 0, 0, 0);
     CHECK(calls == 2 && captured == 2 && !DemolishHook_InDemolish());
+
+    // A new site at exactly the same coordinates, even at the same
+    // address and native index, must not inherit a pending demolition.
+    capturing = true;
+    last = 0;
+    sequence = 12;
+    HookedMake((BYTE*)replacement);
+    CHECK(Buildings_ApplyDemolishCommand(pending) && last == a);
+    HookedDemolish(world, replacement, 1, 2, 3, 4, 5);
+    CHECK(captured == 3 && pending.demolishOrigin != 1);
+    last = 0;
+    HookedFree((BYTE*)replacement);
+    CHECK(!g_origins.count((BYTE*)replacement));
+    sequence = 0;
+    step = 12;
+    HookedMake((BYTE*)replacement); // simulation tick, not command 12
+    CHECK(Buildings_ApplyDemolishCommand(pending) && !last);
+    const auto tickOrigin = SiteWatch_BuildingOrigin((BYTE*)replacement);
+    CHECK(tickOrigin > 1 && tickOrigin != pending.demolishOrigin);
+
+    // A peer made the same site at another address. The debug toggle
+    // must have no effect on identity, and a fresh load starts over.
+    SiteWatch_Reset();
+    sequence = 12;
+    HookedMake((BYTE*)a);
+    sequence = 0;
+    SiteWatch_SetOn(true);
+    SiteWatch_SetOn(false);
+    CHECK(Buildings_ApplyDemolishCommand(pending) && last == a);
+    SiteWatch_Reset();
+    last = 0;
+    CHECK(Buildings_ApplyDemolishCommand(pending) && !last);
+    step += 12;
+    HookedMake((BYTE*)a);
+    CHECK(SiteWatch_BuildingOrigin((BYTE*)a) == tickOrigin);
+
+    // Equal position and category, but two different subtypes in the save.
+    alignas(8) static BYTE otherType[sizeof(type)];
+    *(int*)(otherType + TYPE_CATEGORY_OFFSET) = 7;
+    *(int*)(otherType + TYPE_SUBTYPE_OFFSET) = 3;
+    *(__int64*)(a + OBJ_TYPE_OFFSET) = (__int64)type;
+    *(__int64*)(replacement + OBJ_TYPE_OFFSET) = (__int64)otherType;
+    SiteWatch_Reset();
+    HookedDemolish(world, replacement, 1, 2, 3, 4, 5);
+    CHECK(captured == 4 && pending.demolishSubtype == 3);
+    CHECK(Buildings_ApplyDemolishCommand(pending) && last == replacement);
     if (!failures) puts("Building demolition checks passed.");
     return failures ? 1 : 0;
 }
